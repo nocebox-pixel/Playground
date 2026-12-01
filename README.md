@@ -23,7 +23,7 @@ Get these from [`dist/`](dist/):
 | `single-file/findings-review-assist.html` | The same app as one self-contained file |
 | `sample_report_synthetic.pdf` | A fake report for trying the app and running the self-test |
 
-Instructions for reviewers and for improving the app with Copilot are in **[docs/COPILOT_GUIDE.md](docs/COPILOT_GUIDE.md)**.
+Instructions for reviewers and for improving the app with Copilot are in **[docs/COPILOT_GUIDE.md](docs/COPILOT_GUIDE.md)**. Planned work is in **[ROADMAP.md](ROADMAP.md)**.
 
 ## Development
 
