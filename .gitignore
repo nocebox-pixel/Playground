@@ -1,0 +1,8 @@
+node_modules
+test/*.png
+*.log
+.DS_Store
+# never commit real reports or review data
+*_review.csv
+*_review.html
+digit_library*.json

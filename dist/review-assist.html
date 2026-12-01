@@ -1,0 +1,1314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Findings Review Assist</title>
+<!--
+  FINDINGS REVIEW ASSIST 1.1.0 — offline review tool for condition reports.
+  Needs pdf-engine.js (pdf.js 6.2.108) in the same folder, unless this is the single-file build.
+  No network, no install, no data leaves the machine.
+
+  CODE MAP (search for the banner text, e.g. "=== [MARKERS]"):
+    [CONFIG]      default settings — most tuning happens here or in the Settings dialog
+    [CUSTOM]      ★ the place for team-specific changes (settings, extra checks) — edit here first
+    [PDFJS]       loads the PDF engine
+    [GEOMETRY]    matrix / point helpers
+    [TEXT]        text extraction and line grouping
+    [OPSCAN]      walks the PDF drawing instructions, collects red vector paths and images
+    [MARKERS]     finds red circles and the digit shapes inside them
+    [GLYPHS]      digit shape fingerprints, matching, clustering, the digit library
+    [TABLE]       parses Table 3.1 rows (multi-page)
+    [PHOTOS]      parses "Photograph 3a: ..." captions and locates the photo image
+    [SECTIONS]    auto-detects which pages are table / drawings / photos
+    [ANALYSIS]    joins everything into findings and computes the checks
+    [RENDER]      page rendering cache and crops
+    [VIEWER]      drawing pane (zoom / pan / highlight)
+    [UI]          toolbar, strip, photo pane, dialogs, keyboard
+    [DIAGNOSTICS] the text report to paste into Copilot when something isn't detected
+    [HEALTH]      plain-language health check with short codes (T1, D2, P1 …)
+    [SELFTEST]    regression test against sample_report_synthetic.pdf — run after every change
+-->
+<style>
+:root{
+  --strip-h: 12vh; --photo-w: 34%;
+  --bg:#eef0f3; --panel:#ffffff; --ink:#1d2430; --muted:#667085; --line:#d5dae1;
+  --accent:#1f6feb; --sel:#ff9f0a; --cur:#ff2d55; --ok:#1a7f37; --warn:#b26b00; --err:#c62828;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size:14px; color:var(--ink);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:#9aa4b2} button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+input[type=text],input[type=number],textarea,select{border:1px solid var(--line);border-radius:6px;padding:4px 8px;background:#fff}
+#app{display:grid;grid-template-rows:auto var(--strip-h) 6px 1fr;height:100vh}
+/* toolbar */
+#tb{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+#tb button{padding:3px 8px;font-size:13px}#tb .grp{gap:3px!important;padding-right:6px!important}
+#tb .grp{display:flex;align-items:center;gap:4px;padding-right:8px;border-right:1px solid var(--line)}
+#tb .grp:last-child{border-right:0}
+#tb .title{font-weight:700;margin-right:4px}
+#fnum{width:64px;text-align:center;font-weight:700;font-size:16px}
+#locLabel{min-width:96px;text-align:center;color:var(--muted)}
+.badge{display:inline-block;min-width:18px;padding:0 6px;border-radius:9px;background:var(--err);color:#fff;font-size:12px;text-align:center}
+.chip{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line);background:#f7f8fa;margin-right:4px}
+.chip.ok{color:var(--ok);border-color:#a6d8b5;background:#eef8f1}.chip.warn{color:var(--warn);border-color:#f0cf98;background:#fff7e8}.chip.err{color:var(--err);border-color:#f2b0b0;background:#fdeeee}
+#verifyBtn.on,#tickBtn.on{background:var(--ok);border-color:var(--ok);color:#fff}
+#healthDot{color:var(--muted)} #healthDot.ok{color:var(--ok)} #healthDot.warn{color:var(--warn)} #healthDot.bad{color:var(--err)}
+.hrow{display:grid;grid-template-columns:54px 26px 1fr;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);align-items:start}
+.hrow .code{font-family:ui-monospace,Consolas,monospace;font-weight:700}.hrow .fix{color:var(--muted);font-size:12px;margin-top:2px}
+.hline{font-family:ui-monospace,Consolas,monospace;font-size:15px;background:#f2f4f7;border-radius:6px;padding:8px 10px;margin-bottom:10px}
+/* strip */
+#strip{background:var(--panel);border-bottom:1px solid var(--line);overflow:auto;display:flex;gap:10px;padding:4px 10px}
+#stripMeta{flex:0 0 150px;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:3px;padding-top:2px}
+#stripMeta .big{font-size:22px;font-weight:800;color:var(--ink)}
+#stripImgs{flex:1;min-width:0}
+#stripImgs canvas{display:block}
+#stripMsg{padding:8px;color:var(--err);font-weight:600}
+#stripHandle{background:var(--line);cursor:row-resize}
+/* main */
+#main{display:grid;grid-template-columns:1fr 6px var(--photo-w);min-height:0}
+#main.nophotos{grid-template-columns:1fr 0 0}
+#main.nophotos #photoPane,#main.nophotos #vHandle{display:none}
+#drawPane{position:relative;overflow:hidden;background:#cfd4db;min-width:0;touch-action:none}
+#stage{position:absolute;left:0;top:0;transform-origin:0 0;box-shadow:0 1px 6px rgba(0,0,0,.25);background:#fff}
+#stage canvas{position:absolute;left:0;top:0}
+#stage svg{position:absolute;left:0;top:0;overflow:visible}
+#drawInfo{position:absolute;left:8px;bottom:8px;background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:6px;padding:3px 8px;font-size:12px;color:var(--muted);pointer-events:none}
+#drawBtns{position:absolute;right:8px;top:8px;display:flex;gap:4px}
+#vHandle{background:var(--line);cursor:col-resize}
+#photoPane{background:var(--panel);overflow:auto;padding:8px;min-width:0}
+#photoPane h3{margin:2px 0 8px;font-size:14px}
+.photo{border:1px solid var(--line);border-radius:8px;margin-bottom:10px;overflow:hidden;cursor:zoom-in;background:#fafbfc}
+.photo canvas{display:block;max-width:100%;max-height:40vh;margin:0 auto;height:auto}
+.photo .cap{padding:4px 8px;font-size:12px}
+/* markers overlay */
+.mk{fill:none;stroke:#2f6feb;stroke-opacity:.0;stroke-width:1;cursor:pointer;pointer-events:all}
+.showall .mk{stroke-opacity:.55}
+.mk.unread{stroke:#c62828;stroke-opacity:.9;stroke-dasharray:3 2}
+.mk.done{stroke:var(--ok);stroke-opacity:.85;stroke-width:2}
+.mk.sel{stroke:var(--sel);stroke-opacity:1;stroke-width:3}
+.mk.cur{stroke:var(--cur);stroke-opacity:1;stroke-width:4}
+.pulse{fill:none;stroke:var(--cur);stroke-width:2;pointer-events:none;animation:pulse 1.4s ease-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes pulse{0%{opacity:.9;transform:scale(1)}100%{opacity:0;transform:scale(2.6)}}
+.dbg-sp{fill:none;stroke:#00a3a3;stroke-width:.4}.dbg-c{fill:none;stroke:#00c853;stroke-width:.8;stroke-dasharray:2 1}
+/* dialogs */
+.modal{position:fixed;inset:0;background:rgba(20,25,35,.45);display:none;align-items:center;justify-content:center;z-index:50}
+.modal.open{display:flex}
+.dlg{background:var(--panel);border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.3);width:min(980px,94vw);max-height:90vh;display:flex;flex-direction:column}
+.dlg header{padding:12px 16px;border-bottom:1px solid var(--line);font-weight:700;display:flex;align-items:center;gap:8px}
+.dlg header .sp{flex:1}
+.dlg .body{padding:14px 16px;overflow:auto}
+.dlg footer{padding:10px 16px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end}
+.muted{color:var(--muted)} .small{font-size:12px}
+table.grid{border-collapse:collapse;width:100%;font-size:13px}
+table.grid th,table.grid td{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
+table.grid tr.click:hover{background:#f2f6ff;cursor:pointer}
+.secrow{display:grid;grid-template-columns:110px 220px 1fr;gap:8px;align-items:center;margin:8px 0}
+.drop{border:2px dashed #9aa4b2;border-radius:12px;padding:40px;text-align:center;background:#fafbfc}
+.drop.hover{border-color:var(--accent);background:#f2f6ff}
+.glyphs{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.gcard{border:1px solid var(--line);border-radius:8px;padding:8px;display:flex;gap:8px;align-items:center}
+.gcard canvas{border:1px solid var(--line);image-rendering:pixelated;background:#fff}
+.gcard input{width:52px;font-size:20px;text-align:center;font-weight:700}
+.tabs{display:flex;gap:4px}.tabs button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#1d2430;color:#fff;padding:8px 14px;border-radius:8px;display:none;z-index:60}
+#progress{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:10px 0}#progress div{height:100%;background:var(--accent);width:0}
+textarea.diag{width:100%;height:50vh;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.kbd{font-family:ui-monospace,Consolas,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:12px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="tb">
+    <div class="grp"><span class="title">Findings Review</span><button id="openBtn" title="Open a report PDF">Open PDF…</button><input id="fileIn" type="file" accept="application/pdf" hidden><input id="stFile" type="file" accept="application/pdf" hidden></div>
+    <div class="grp">
+      <button id="prevF" title="Previous finding (↑)">◀</button>
+      <input id="fnum" type="text" inputmode="numeric" placeholder="#" title="Type a finding number and press Enter">
+      <button id="nextF" title="Next finding (↓)">▶</button>
+    </div>
+    <div class="grp">
+      <button id="prevL" title="Previous location (←)">‹</button>
+      <span id="locLabel">–</span>
+      <button id="nextL" title="Next location (→)">›</button>
+      <button id="tickBtn" title="Location checked — Space ticks it and moves to the next location / finding">✓ Location</button>
+    </div>
+    <div class="grp" id="chips"></div>
+    <div class="grp"><button id="verifyBtn" title="Mark finding as reviewed (V)">✓ Verified</button><button id="noteBtn" title="Add a note to this finding">Note</button></div>
+    <div class="grp">
+      <button id="healthBtn" title="Detection health check">Health <span id="healthDot">●</span></button>
+      <button id="summaryBtn">Summary <span id="issueBadge" class="badge" hidden>0</span></button>
+      <button id="photosBtn" title="Show/hide photo pane (P)">Photos</button>
+      <button id="sectionsBtn">Sections</button>
+      <button id="settingsBtn">Settings</button>
+      <button id="diagBtn">Diagnostics</button>
+    </div>
+  </div>
+  <div id="strip"><div id="stripMeta"></div><div id="stripImgs"><div class="muted" style="padding:8px">Open a report PDF to begin.</div></div></div>
+  <div id="stripHandle" title="Drag to resize"></div>
+  <div id="main">
+    <div id="drawPane">
+      <div id="stage"><canvas id="pageCanvas"></canvas><svg id="overlay"></svg></div>
+      <div id="drawBtns"><button id="fitBtn" title="Fit page (F)">Fit</button><button id="zoomMk" title="Zoom to current marker (Z)">Zoom to marker</button><button id="allMkBtn" title="Outline every detected marker on this page">All markers</button></div>
+      <div id="drawInfo">No drawing</div>
+    </div>
+    <div id="vHandle" title="Drag to resize"></div>
+    <div id="photoPane"><h3>Photos</h3><div id="photoList" class="muted small">–</div></div>
+  </div>
+</div>
+
+<!-- start / setup dialog -->
+<div class="modal open" id="mSetup"><div class="dlg">
+  <header><span id="setupTitle">Open a report</span><span class="sp"></span></header>
+  <div class="body" id="setupBody">
+    <div class="drop" id="drop">
+      <p style="font-size:16px"><b>Drop the report PDF here</b> or <button id="openBtn2" class="primary">Choose PDF…</button></p>
+      <p class="muted small">The file is read on this computer only. Nothing is uploaded.</p>
+    </div>
+    <p class="small muted" style="margin-top:12px">After any change to this app: <a href="#" id="selfTestLink">run the self-test</a> (choose <span class="kbd">sample_report_synthetic.pdf</span>).</p>
+    <div hidden>
+    </div>
+  </div>
+  <footer id="setupFoot"></footer>
+</div></div>
+
+<div class="modal" id="mSummary"><div class="dlg">
+  <header><span>Summary</span><div class="tabs"><button data-tab="findings" class="on">Findings</button><button data-tab="issues">Issues</button></div>
+    <label class="small" style="margin-left:12px"><input type="checkbox" id="onlyProblems"> only problems</label><span class="sp"></span>
+    <button id="exportCsv">Export CSV</button><button id="exportHtml">Export report</button><button data-close>Close</button></header>
+  <div class="body" id="summaryBody"></div>
+</div></div>
+
+<div class="modal" id="mSettings"><div class="dlg">
+  <header>Settings<span class="sp"></span><button data-close>Close</button></header>
+  <div class="body" id="settingsBody"></div>
+  <footer><button id="setReset">Reset to defaults</button><button id="libExport">Export digit library</button><button id="libImport">Import digit library</button><input type="file" id="libFile" accept=".json" hidden><button id="setApply" class="primary">Apply &amp; re-analyse</button></footer>
+</div></div>
+
+<div class="modal" id="mDiag"><div class="dlg">
+  <header>Diagnostics<span class="sp"></span><label class="small"><input type="checkbox" id="dbgOverlay"> show detection overlay on drawing</label><button id="selfTestBtn">Run self-test…</button><button id="diagCopy">Copy</button><button data-close>Close</button></header>
+  <div class="body"><p class="small muted">If something isn't detected, copy this report into Copilot together with the instructions in COPILOT_GUIDE.md. It contains counts, colours and short text samples, which is enough to adjust the settings or code.</p><textarea class="diag" id="diagText" readonly></textarea></div>
+</div></div>
+
+<div class="modal" id="mHealth"><div class="dlg" style="width:min(760px,94vw)">
+  <header>Health check<span class="sp"></span><button id="healthCopy">Copy</button><button data-close>Close</button></header>
+  <div class="body" id="healthBody"></div>
+</div></div>
+
+<div class="modal" id="mPhoto"><div class="dlg" style="width:96vw;max-height:96vh">
+  <header><span id="mPhotoTitle"></span><span class="sp"></span><button data-close>Close</button></header>
+  <div class="body" id="mPhotoBody" style="text-align:center"></div>
+</div></div>
+
+<div class="modal" id="mMarker"><div class="dlg" style="width:min(520px,94vw)">
+  <header>Marker<span class="sp"></span><button data-close>Close</button></header>
+  <div class="body" id="mMarkerBody"></div>
+  <footer><button id="mkClear">Remove correction</button><button id="mkSave" class="primary">Save</button></footer>
+</div></div>
+
+<div id="toast"></div>
+
+
+<script type="module">
+"use strict";
+const APP_VERSION = '1.1.0';
+
+/* =========================================================================
+   === [CONFIG] ============================================================
+   Defaults. Users change these in Settings (saved in the browser). Copilot:
+   for a team-wide change prefer CUSTOM.settings below.
+   ========================================================================= */
+const DEFAULTS = {
+  red: { hueTol: 25, satMin: 0.45, valMin: 0.35 },          // what counts as "red" (HSV: hue within ±hueTol° of 0)
+  circle: { minR: 2, maxR: 80, roundTol: 0.16, minPts: 8, bandLo: 0.6, bandHi: 1.6 }, // marker circle detection (page units = points)
+  glyph: { size: 32, matchMin: 0.70, ambiguity: 0.04, clusterMin: 0.80 },             // digit shape matching
+  table: { titleRe: 'Table\\s*3\\.1\\b', endRe: '^\\s*Table\\s*(?!3\\.1\\b)\\d+\\.\\d+', numColTol: 8, maxPages: 12 },
+  photo: { captionRe: '^\\s*Photo(?:graph)?s?\\s*(?:No\\.?\\s*)?(\\d{1,2})\\s*([a-zA-Z])?\\s*[:.\\-\\u2013\\u2014]\\s*(.*)$', captionCheck: true },
+  view: { markerPx: 16, autoZoom: true },
+  markers: { mode: 'auto' }   // 'auto' = vector, falling back to raster if a page yields nothing; 'vector'; 'raster'
+};
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } }
+};
+const deepMerge = (a, b) => { const o = structuredClone(a); for (const k in (b || {})) o[k] = (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k])) ? deepMerge(o[k] || {}, b[k]) : b[k]; return o; };
+
+/* =========================================================================
+   === [CUSTOM] ============================================================
+   ★ COPILOT: make team-specific changes HERE rather than in the core code.
+   - settings:     overrides of DEFAULTS for your report template.
+                   Example: { table: { titleRe: 'Table\\s*3[.\\-]1\\b' }, red: { hueTol: 35 } }
+   - extraChecks:  add your own checks. Call add(level, findingNumber, text)
+                   level = 'err' | 'warn' | 'info'. S.findings is a Map of
+                   n -> { n, row:{text,page}, markers:[{page,x,y}], photos:[{id,desc,caption}] }
+   - afterAnalyse: runs after every analysis (e.g. to tweak S.rows or S.photos).
+   The self-test ignores CUSTOM.settings and custom checks, so it keeps
+   testing the core code.
+   ========================================================================= */
+const CUSTOM = {
+  settings: {},
+  extraChecks(S, add) { /* e.g. for (const f of S.findings.values()) if (f.photos.length > 5) add('warn', f.n, `Finding ${f.n} has more than 5 photos`); */ },
+  afterAnalyse(S) { }
+};
+let CFG = deepMerge(deepMerge(DEFAULTS, CUSTOM.settings), LS.get('fra.settings', {}));
+const BASE = () => deepMerge(DEFAULTS, CUSTOM.settings);   // the defaults this team sees
+
+/* =========================================================================
+   === [PDFJS] =============================================================
+   The engine comes from pdf-engine.js (window.__PDFJS_ENGINE = {lib, worker}
+   as base64). Do not edit pdf-engine.js.
+   ========================================================================= */
+async function loadPdfjs() {
+  const E = window.__PDFJS_ENGINE;
+  if (!E) throw new Error('PDF engine not found. Keep pdf-engine.js in the same folder as this HTML file (or use the single-file build).');
+  const blobOf = b64 => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type: 'text/javascript' }); };
+  const lib = await import(URL.createObjectURL(blobOf(E.lib)));
+  lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blobOf(E.worker));
+  return lib;
+}
+const pdfjsReady = loadPdfjs();
+let pdfjs, OPN = {};  // OPN: op number -> op name
+
+/* =========================================================================
+   === [GEOMETRY] ==========================================================
+   ========================================================================= */
+const I = [1, 0, 0, 1, 0, 0];
+const mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+const ap = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+const scaleOf = m => Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+const median = a => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+const bboxOf = pts => { let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity; for (const [x, y] of pts) { if (x < a) a = x; if (y < b) b = y; if (x > c) c = x; if (y > d) d = y; } return [a, b, c, d]; };
+const unionBox = (p, q) => [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[2], q[2]), Math.max(p[3], q[3])];
+const hexToRgb = c => { if (typeof c === 'string' && c[0] === '#') { const n = parseInt(c.slice(1, 7), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; } if (c && c.length >= 3) return [c[0], c[1], c[2]]; return null; };
+const rgbHex = c => '#' + c.map(v => (v | 0).toString(16).padStart(2, '0')).join('');
+function isRed(rgb) {
+  if (!rgb) return false; const [r, g, b] = rgb.map(v => v / 255); const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  if (mx < CFG.red.valMin || mx === 0) return false; const s = (mx - mn) / mx; if (s < CFG.red.satMin) return false;
+  if (mx !== r) return false; let h = 60 * (((g - b) / (mx - mn)) % 6); if (h > 180) h -= 360; return Math.abs(h) <= CFG.red.hueTol;
+}
+const parsePages = (s, max) => { const out = new Set(); for (const part of String(s || '').split(/[,\s]+/)) { const m = part.match(/^(\d+)(?:-(\d+))?$/); if (!m) continue; let a = +m[1], b = m[2] ? +m[2] : a; if (a > b) [a, b] = [b, a]; for (let i = a; i <= Math.min(b, max); i++) if (i >= 1) out.add(i); } return [...out].sort((a, b) => a - b); };
+const fmtPages = arr => { const s = [...arr].sort((a, b) => a - b); const out = []; for (let i = 0; i < s.length; i++) { let j = i; while (j + 1 < s.length && s[j + 1] === s[j] + 1) j++; out.push(j > i ? `${s[i]}-${s[j]}` : `${s[i]}`); i = j; } return out.join(', '); };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+/* =========================================================================
+   STATE
+   ========================================================================= */
+const S = {
+  pdf: null, fileName: '', fp: '', numPages: 0,
+  info: new Map(),   // pn -> {w,h,vpT}
+  lines: new Map(),  // pn -> text lines
+  scans: new Map(),  // pn -> op scan result
+  sections: { table: [], drawings: [], photos: [] }, detected: null,
+  rows: new Map(), header: null, tableMeta: {}, dupRows: [],
+  markers: [], photos: [], photoNoise: [],
+  findings: new Map(), order: [], issues: [],
+  glyphLib: LS.get('fra.glyphLib', []),   // [{label, bits(base64), size}]
+  review: { verified: {}, notes: {}, corrections: {}, locs: {} },
+  cur: null, loc: 0, readyForReview: false
+};
+const docKey = () => 'fra.doc.' + S.fp;
+const saveDoc = () => LS.set(docKey(), { sections: S.sections, review: S.review, cur: S.cur });
+
+/* =========================================================================
+   === [TEXT] ==============================================================
+   ========================================================================= */
+async function pageInfo(pn) {
+  if (S.info.has(pn)) return S.info.get(pn);
+  const page = await S.pdf.getPage(pn); const vp = page.getViewport({ scale: 1 });
+  const inf = { w: vp.width, h: vp.height, vpT: vp.transform }; S.info.set(pn, inf); return inf;
+}
+async function getLines(pn) {
+  if (S.lines.has(pn)) return S.lines.get(pn);
+  const page = await S.pdf.getPage(pn); const inf = await pageInfo(pn);
+  const tc = await page.getTextContent();
+  const items = [];
+  for (const it of tc.items) {
+    if (!it.str || !it.str.trim()) continue;
+    const m = mul(inf.vpT, it.transform); const h = Math.hypot(m[2], m[3]) || 8;
+    const x = m[4], y = m[5]; const w = Math.abs(it.width) * scaleOf(inf.vpT) || it.str.length * h * 0.5;
+    items.push({ str: it.str, x, y, h, w, right: x + w, top: y - h * 0.85, bottom: y + h * 0.25 });
+  }
+  items.sort((a, b) => a.y - b.y || a.x - b.x);
+  const lines = [];
+  for (const it of items) {
+    const L = lines.find(l => Math.abs(l.y - it.y) < Math.max(l.h, it.h) * 0.45 && !(it.x < l.right && it.right > l.x && Math.abs(l.y - it.y) > 1));
+    if (L) { L.items.push(it); L.x = Math.min(L.x, it.x); L.right = Math.max(L.right, it.right); L.top = Math.min(L.top, it.top); L.bottom = Math.max(L.bottom, it.bottom); L.h = Math.max(L.h, it.h); }
+    else lines.push({ items: [it], y: it.y, x: it.x, right: it.right, top: it.top, bottom: it.bottom, h: it.h });
+  }
+  for (const L of lines) {
+    L.items.sort((a, b) => a.x - b.x);
+    let t = ''; let prev = null;
+    for (const it of L.items) { if (prev) t += (it.x - prev.right > it.h * 0.15 && !t.endsWith(' ') && !it.str.startsWith(' ')) ? ' ' : ''; t += it.str; prev = it; }
+    L.text = t.replace(/\s+/g, ' ').trim();
+  }
+  lines.sort((a, b) => a.y - b.y);
+  S.lines.set(pn, lines); return lines;
+}
+
+/* =========================================================================
+   === [OPSCAN] ============================================================
+   Walks pdf.js operator list. Tracks transform + colour, collects RED painted
+   sub-paths in page units (points, y down), plus image boxes and colour stats.
+   pdf.js 5/6 format: constructPath args = [paintOp, [Float32Array pathData], minMax]
+   pathData codes: 0 moveTo(x,y) 1 lineTo(x,y) 2 curveTo(6) 3 quadTo(4) 4 close
+   ========================================================================= */
+async function opScan(pn, { wantPaths = true } = {}) {
+  const cached = S.scans.get(pn); if (cached && (cached.hasPaths || !wantPaths)) return cached;
+  const page = await S.pdf.getPage(pn); const inf = await pageInfo(pn);
+  const ol = await page.getOperatorList();
+  const res = { red: [], images: [], colors: {}, redText: 0, paths: 0, hasPaths: wantPaths, opCount: ol.fnArray.length };
+  let gs = { ctm: inf.vpT, fill: [0, 0, 0], stroke: [0, 0, 0], lw: 1 }; const stack = [];
+  const paintKind = { stroke: 'S', closeStroke: 'S', fill: 'F', eoFill: 'E', fillStroke: 'FS', eoFillStroke: 'ES', closeFillStroke: 'FS', closeEOFillStroke: 'ES' };
+  let opId = 0;
+  for (let i = 0; i < ol.fnArray.length; i++) {
+    const name = OPN[ol.fnArray[i]]; const a = ol.argsArray[i];
+    switch (name) {
+      case 'save': stack.push(gs); gs = { ...gs }; break;
+      case 'restore': if (stack.length) gs = stack.pop(); break;
+      case 'transform': gs.ctm = mul(gs.ctm, a); break;
+      case 'paintFormXObjectBegin': stack.push(gs); gs = { ...gs }; if (a && a[0]) gs.ctm = mul(gs.ctm, a[0]); break;
+      case 'paintFormXObjectEnd': if (stack.length) gs = stack.pop(); break;
+      case 'setStrokeRGBColor': gs.stroke = hexToRgb(a[0]); break;
+      case 'setFillRGBColor': gs.fill = hexToRgb(a[0]); break;
+      case 'setStrokeTransparent': gs.stroke = null; break;
+      case 'setFillTransparent': gs.fill = null; break;
+      case 'setLineWidth': gs.lw = a[0]; break;
+      case 'showText': case 'showSpacedText': if (isRed(gs.fill)) res.redText++; break;
+      case 'paintImageXObject': case 'paintInlineImageXObject': case 'paintImageMaskXObject': case 'paintImageXObjectRepeat': {
+        const pts = [ap(gs.ctm, 0, 0), ap(gs.ctm, 1, 0), ap(gs.ctm, 0, 1), ap(gs.ctm, 1, 1)];
+        const b = bboxOf(pts); if ((b[2] - b[0]) > 20 && (b[3] - b[1]) > 20) res.images.push(b); break;
+      }
+      case 'constructPath': {
+        const kind = paintKind[OPN[a[0]]]; if (!kind) break; res.paths++; opId++;
+        const sRed = kind.includes('S') && isRed(gs.stroke), fRed = (kind.includes('F') || kind.includes('E')) && isRed(gs.fill);
+        const col = kind.includes('S') && !kind.includes('F') && !kind.includes('E') ? gs.stroke : gs.fill;
+        if (col) { const k = rgbHex(col); res.colors[k] = (res.colors[k] || 0) + 1; }
+        if (!wantPaths || !(sRed || fRed)) break;
+        const data = a[1] && a[1][0]; if (!data || typeof data.length !== 'number') break;
+        const lw = Math.max(0.2, (gs.lw || 1) * scaleOf(gs.ctm));
+        const subs = splitPath(data, gs.ctm);
+        for (const sp of subs) { sp.op = opId; sp.paint = fRed ? (kind.includes('E') ? 'evenodd' : 'nonzero') : 'stroke'; sp.lw = lw; sp.bbox = bboxOf(sp.pts); res.red.push(sp); }
+        break;
+      }
+    }
+  }
+  if (!wantPaths && cached) return cached;
+  S.scans.set(pn, res); return res;
+}
+function splitPath(d, m) {
+  const subs = []; let cur = null, cx = 0, cy = 0;
+  const push = (x, y) => { const p = ap(m, x, y); cur.pts.push(p); cur.raw.push(p); };
+  for (let i = 0; i < d.length;) {
+    const c = d[i++];
+    if (c === 0) { cx = d[i++]; cy = d[i++]; cur = { pts: [], raw: [], cmds: [], closed: false }; subs.push(cur); push(cx, cy); cur.cmds.push(['M', ap(m, cx, cy)]); }
+    else if (c === 1) { if (!cur) { cur = { pts: [], raw: [], cmds: [], closed: false }; subs.push(cur); } cx = d[i++]; cy = d[i++]; push(cx, cy); cur.cmds.push(['L', ap(m, cx, cy)]); }
+    else if (c === 2) { const x1 = d[i++], y1 = d[i++], x2 = d[i++], y2 = d[i++], x3 = d[i++], y3 = d[i++]; if (!cur) break;
+      for (let t = 1; t <= 8; t++) { const s = t / 8, u = 1 - s; push(u * u * u * cx + 3 * u * u * s * x1 + 3 * u * s * s * x2 + s * s * s * x3, u * u * u * cy + 3 * u * u * s * y1 + 3 * u * s * s * y2 + s * s * s * y3); }
+      cur.cmds.push(['C', ap(m, x1, y1), ap(m, x2, y2), ap(m, x3, y3)]); cx = x3; cy = y3; }
+    else if (c === 3) { const x1 = d[i++], y1 = d[i++], x2 = d[i++], y2 = d[i++]; if (!cur) break;
+      for (let t = 1; t <= 6; t++) { const s = t / 6, u = 1 - s; push(u * u * cx + 2 * u * s * x1 + s * s * x2, u * u * cy + 2 * u * s * y1 + s * s * y2); }
+      cur.cmds.push(['Q', ap(m, x1, y1), ap(m, x2, y2)]); cx = x2; cy = y2; }
+    else if (c === 4) { if (cur) { cur.closed = true; cur.cmds.push(['Z']); } }
+    else break; // unknown code: stop safely
+  }
+  for (const s of subs) delete s.raw;
+  return subs.filter(s => s.pts.length > 0);
+}
+
+/* =========================================================================
+   === [MARKERS] ===========================================================
+   A marker = red closed round sub-path (circle) with red content inside it.
+   Content is split into digits by horizontal position.
+   ========================================================================= */
+function circleFit(sp) {
+  const c = CFG.circle; const p = sp.pts; if (p.length < c.minPts) return null;
+  const [x0, y0, x1, y1] = sp.bbox; const w = x1 - x0, h = y1 - y0;
+  if (w < 2 * c.minR || w > 2 * c.maxR || Math.abs(w - h) / Math.max(w, h) > c.roundTol) return null;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, r = (w + h) / 4;
+  const first = p[0], last = p[p.length - 1];
+  if (!sp.closed && Math.hypot(first[0] - last[0], first[1] - last[1]) > 0.3 * r) return null;
+  const sectors = new Set();
+  for (const [x, y] of p) { const d = Math.hypot(x - cx, y - cy); if (Math.abs(d - r) / r > c.roundTol) return null; sectors.add(Math.floor(((Math.atan2(y - cy, x - cx) + Math.PI) / (2 * Math.PI)) * 12) % 12); }
+  if (sectors.size < 10) return null;
+  return { x: cx, y: cy, r };
+}
+function detectMarkers(pn, scan) {
+  const red = scan.red; const cands = [];
+  red.forEach((sp, i) => { const c = circleFit(sp); if (c) cands.push({ ...c, i }); });
+  cands.sort((a, b) => b.r - a.r);
+  const outer = [];
+  for (const c of cands) {
+    if (outer.some(o => Math.hypot(o.x - c.x, o.y - c.y) < o.r * 0.9 && c.r < o.r * 0.78)) continue; // inside a bigger circle: digit content (e.g. "0")
+    const ring = outer.find(o => Math.hypot(o.x - c.x, o.y - c.y) < 0.3 * o.r && c.r >= o.r * 0.78);   // concentric = same ring (outlined circle)
+    if (ring) { ring.ring.push(c.i); continue; }
+    outer.push({ x: c.x, y: c.y, r: c.r, ring: [c.i], content: [] });
+  }
+  const used = new Set(outer.flatMap(o => o.ring));
+  red.forEach((sp, i) => {
+    if (used.has(i)) return; const b = sp.bbox; const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    for (const o of outer) {
+      if (Math.hypot(cx - o.x, cy - o.y) > 0.85 * o.r) continue;
+      let ok = true; for (const [x, y] of sp.pts) if (Math.hypot(x - o.x, y - o.y) > 1.08 * o.r) { ok = false; break; }
+      if (ok) { o.content.push(i); break; }
+    }
+  });
+  const withC = outer.filter(o => o.content.length);
+  const med = median(withC.map(o => o.r));
+  const markers = withC.filter(o => o.r >= med * CFG.circle.bandLo && o.r <= med * CFG.circle.bandHi);
+  for (const m of markers) { m.page = pn; m.key = `${pn}:${Math.round(m.x)}:${Math.round(m.y)}`; m.groups = groupDigits(m, red); }
+  return { markers, circles: cands.length, rings: outer.length, empty: outer.length - withC.length, rejected: withC.length - markers.length, medR: med };
+}
+async function detectPage(pn, sc) {
+  const mode = CFG.markers.mode;
+  if (mode !== 'raster') { const d = detectMarkers(pn, sc); d.mode = 'vector'; if (d.markers.length || mode === 'vector') return d; if (!(sc.red.length || sc.redText || sc.images.length)) return d; }
+  const r = await rasterDetect(pn); r.mode = 'raster'; return r;
+}
+/* Raster fallback: render the page, find red pixels, find enclosed round holes
+   (circle interiors), read the red shapes inside them. Used when the markers
+   are not plain vector paths (e.g. Type3 font text, images, odd PDF producers). */
+async function rasterDetect(pn) {
+  const inf = await pageInfo(pn); const s = Math.min(4, Math.sqrt(30e6 / (inf.w * inf.h)));
+  const { canvas, scale } = await renderPage(pn, s); const W = canvas.width, H = canvas.height;
+  const px = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const mask = new Uint8Array(W * H); for (let i = 0, j = 0; i < mask.length; i++, j += 4) if (isRed([px[j], px[j + 1], px[j + 2]])) mask[i] = 1;
+  // background reachable from the border (4-connected) = outside
+  const lab = new Int32Array(W * H); const q = new Int32Array(W * H); let qh = 0, qt = 0;
+  const seed = i => { if (!mask[i] && !lab[i]) { lab[i] = -1; q[qt++] = i; } };
+  for (let x = 0; x < W; x++) { seed(x); seed((H - 1) * W + x); } for (let y = 0; y < H; y++) { seed(y * W); seed(y * W + W - 1); }
+  while (qh < qt) { const i = q[qh++]; const x = i % W; if (x > 0) seed(i - 1); if (x < W - 1) seed(i + 1); if (i >= W) seed(i - W); if (i < W * (H - 1)) seed(i + W); }
+  // enclosed background regions
+  const regs = []; let id = 0;
+  for (let i0 = 0; i0 < W * H; i0++) {
+    if (mask[i0] || lab[i0]) continue; id++; qh = qt = 0; q[qt++] = i0; lab[i0] = id; let x0 = W, y0 = H, x1 = 0, y1 = 0, n = 0;
+    while (qh < qt) { const i = q[qh++]; const x = i % W, y = (i / W) | 0; n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < W * (H - 1) ? i + W : -1]) if (j >= 0 && !mask[j] && !lab[j]) { lab[j] = id; q[qt++] = j; } }
+    regs.push({ id, x0, y0, x1, y1, n });
+  }
+  const c = CFG.circle; const cands = [];
+  for (const g of regs) {
+    const w = g.x1 - g.x0 + 1, h = g.y1 - g.y0 + 1; if (w < 2 * c.minR * scale * 0.7 || w > 2 * c.maxR * scale) continue;
+    if (Math.abs(w - h) / Math.max(w, h) > c.roundTol) continue;
+    // a disc fills its inscribed ellipse but leaves the bbox corners empty; a rectangle fills the corners too
+    let inE = 0, inN = 0, cornerReg = 0, cornerN = 0; const ecx = (g.x0 + g.x1 + 1) / 2, ecy = (g.y0 + g.y1 + 1) / 2, ea = w / 2, eb = h / 2;
+    for (let y = g.y0; y <= g.y1; y++) for (let x = g.x0; x <= g.x1; x++) { const i = y * W + x; const e = ((x + 0.5 - ecx) / ea) ** 2 + ((y + 0.5 - ecy) / eb) ** 2;
+      if (e <= 0.85) { inN++; if (lab[i] !== -1) inE++; } else if (e > 1.15) { cornerN++; if (lab[i] === g.id) cornerReg++; } }
+    const fillIn = inE / Math.max(1, inN), fillCorner = cornerReg / Math.max(1, cornerN);
+    if (fillIn < 0.97 || fillCorner > 0.3) continue;   // disc, not a rectangle or blob
+    cands.push({ x: (g.x0 + g.x1 + 1) / 2, y: (g.y0 + g.y1 + 1) / 2, ri: (w + h) / 4, g });
+  }
+  cands.sort((a, b) => b.ri - a.ri);
+  const keep = cands.filter((a, k) => !cands.slice(0, k).some(b => Math.hypot(a.x - b.x, a.y - b.y) < b.ri && a.ri < b.ri * 0.9));
+  const markers = [];
+  for (const C of keep) {
+    // red pixels strictly inside the interior disc
+    const R = C.ri - 0.8; const xs0 = Math.max(0, Math.floor(C.x - R)), xs1 = Math.min(W - 1, Math.ceil(C.x + R)), ys0 = Math.max(0, Math.floor(C.y - R)), ys1 = Math.min(H - 1, Math.ceil(C.y + R));
+    const seen = new Set(); const comps = [];
+    for (let y = ys0; y <= ys1; y++) for (let x = xs0; x <= xs1; x++) {
+      const i = y * W + x; if (!mask[i] || seen.has(i) || Math.hypot(x + 0.5 - C.x, y + 0.5 - C.y) > R) continue;
+      const st = [i]; seen.add(i); const pts = []; let bx0 = x, by0 = y, bx1 = x, by1 = y;
+      while (st.length) { const k = st.pop(); const kx = k % W, ky = (k / W) | 0; pts.push(k); if (kx < bx0) bx0 = kx; if (kx > bx1) bx1 = kx; if (ky < by0) by0 = ky; if (ky > by1) by1 = ky;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const nx = kx + dx, ny = ky + dy; if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue; const j = ny * W + nx; if (mask[j] && !seen.has(j) && Math.hypot(nx + 0.5 - C.x, ny + 0.5 - C.y) <= R) { seen.add(j); st.push(j); } } }
+      if (pts.length >= 3) comps.push({ pts, b: [bx0, by0, bx1 + 1, by1 + 1] });
+    }
+    if (!comps.length) continue;
+    let gs = comps.map(cm => ({ pts: cm.pts, b: cm.b }));
+    let changed = true; while (changed) { changed = false; outer: for (let a = 0; a < gs.length; a++) for (let b = a + 1; b < gs.length; b++) { const A = gs[a].b, B = gs[b].b; const ov = Math.min(A[2], B[2]) - Math.max(A[0], B[0]); const mw = Math.min(A[2] - A[0], B[2] - B[0]); if (ov > 0 && ov >= 0.25 * mw) { gs[a] = { pts: gs[a].pts.concat(gs[b].pts), b: unionBox(A, B) }; gs.splice(b, 1); changed = true; break outer; } } }
+    gs.sort((p, q2) => p.b[0] - q2.b[0]);
+    const groups = gs.map(G => ({ b: G.b.map(v => v / scale), bits: pixelsToBits(G, W) }));
+    const rr = (C.ri + 1) / scale;
+    markers.push({ page: pn, x: C.x / scale, y: C.y / scale, r: rr, key: `${pn}:${Math.round(C.x / scale)}:${Math.round(C.y / scale)}`, groups, content: gs, raster: true });
+  }
+  const med = median(markers.map(m => m.r));
+  const ok = markers.filter(m => m.r >= med * c.bandLo && m.r <= med * c.bandHi);
+  return { markers: ok, circles: cands.length, rings: keep.length, empty: keep.length - markers.length, rejected: markers.length - ok.length, medR: med };
+}
+function pixelsToBits(G, W) {
+  const N = CFG.glyph.size; const [x0, y0, x1, y1] = G.b; const gw = x1 - x0, gh = y1 - y0;
+  const src = document.createElement('canvas'); src.width = gw; src.height = gh; const sctx = src.getContext('2d'); const im = sctx.createImageData(gw, gh);
+  for (const k of G.pts) { const x = k % W - x0, y = ((k / W) | 0) - y0; im.data[(y * gw + x) * 4 + 3] = 255; }
+  sctx.putImageData(im, 0, 0);
+  let kz = (N * 0.78) / gh; if (gw * kz > N * 0.92) kz = (N * 0.92) / gw;
+  const cv = document.createElement('canvas'); cv.width = N; cv.height = N; const ctx = cv.getContext('2d'); ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(src, N / 2 - gw * kz / 2, N / 2 - gh * kz / 2, gw * kz, gh * kz);
+  const d = ctx.getImageData(0, 0, N, N).data; const bits = new Uint8Array(N * N); for (let i = 0; i < N * N; i++) bits[i] = d[i * 4 + 3] >= 110 ? 1 : 0; return bits;
+}
+function groupDigits(m, red) {
+  let gs = m.content.map(i => ({ idx: [i], b: red[i].bbox.slice() }));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    outer: for (let a = 0; a < gs.length; a++) for (let b = a + 1; b < gs.length; b++) {
+      const A = gs[a].b, B = gs[b].b; const ov = Math.min(A[2], B[2]) - Math.max(A[0], B[0]);
+      const mw = Math.min(A[2] - A[0], B[2] - B[0]);
+      if (ov > 0.02 * m.r && ov >= 0.25 * mw || ov >= 0 && mw < 0.06 * m.r) { gs[a] = { idx: gs[a].idx.concat(gs[b].idx), b: unionBox(A, B) }; gs.splice(b, 1); changed = true; break outer; }
+    }
+  }
+  return gs.sort((p, q) => p.b[0] - q.b[0]);
+}
+
+/* =========================================================================
+   === [GLYPHS] ============================================================
+   Each digit shape is drawn into a small bitmap (fingerprint). Fingerprints
+   are compared with a tolerance of ±1 pixel shift. Unknown shapes are grouped
+   so the user labels each distinct shape once; labels go into the digit library.
+   ========================================================================= */
+function glyphBitmap(group, red) {
+  const N = CFG.glyph.size; const cv = document.createElement('canvas'); cv.width = N; cv.height = N; const ctx = cv.getContext('2d');
+  const [x0, y0, x1, y1] = group.b; const gw = Math.max(x1 - x0, 1e-3), gh = Math.max(y1 - y0, 1e-3);
+  let k = (N * 0.78) / gh; if (gw * k > N * 0.92) k = (N * 0.92) / gw;
+  const ox = N / 2 - (x0 + x1) / 2 * k, oy = N / 2 - (y0 + y1) / 2 * k;
+  const T = (p) => [p[0] * k + ox, p[1] * k + oy];
+  const byOp = new Map(); for (const i of group.idx) { const sp = red[i]; if (!byOp.has(sp.op)) byOp.set(sp.op, []); byOp.get(sp.op).push(sp); }
+  ctx.fillStyle = '#000'; ctx.strokeStyle = '#000'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const sps of byOp.values()) {
+    const path = new Path2D();
+    for (const sp of sps) for (const c of sp.cmds) {
+      if (c[0] === 'M') path.moveTo(...T(c[1])); else if (c[0] === 'L') path.lineTo(...T(c[1]));
+      else if (c[0] === 'C') path.bezierCurveTo(...T(c[1]), ...T(c[2]), ...T(c[3])); else if (c[0] === 'Q') path.quadraticCurveTo(...T(c[1]), ...T(c[2])); else path.closePath();
+    }
+    const sp = sps[0];
+    if (sp.paint === 'stroke') { ctx.lineWidth = Math.max(1.6, sp.lw * k); ctx.stroke(path); } else ctx.fill(path, sp.paint);
+  }
+  const d = ctx.getImageData(0, 0, N, N).data; const bits = new Uint8Array(N * N);
+  for (let i = 0; i < N * N; i++) bits[i] = d[i * 4 + 3] >= 110 ? 1 : 0;
+  return bits;
+}
+function sim(A, B, N) {
+  let best = 0; let na = 0, nb = 0; for (let i = 0; i < A.length; i++) { na += A[i]; nb += B[i]; }
+  if (!na || !nb) return 0;
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    let inter = 0;
+    for (let y = Math.max(0, dy); y < Math.min(N, N + dy); y++) { const ra = y * N, rb = (y - dy) * N; for (let x = Math.max(0, dx); x < Math.min(N, N + dx); x++) if (A[ra + x] && B[rb + x - dx]) inter++; }
+    const iou = inter / (na + nb - inter); if (iou > best) best = iou;
+  }
+  return best;
+}
+const b64 = bits => { let s = ''; for (let i = 0; i < bits.length; i += 8) { let v = 0; for (let j = 0; j < 8; j++) v |= (bits[i + j] || 0) << j; s += String.fromCharCode(v); } return btoa(s); };
+const unb64 = (s, n) => { const bin = atob(s); const bits = new Uint8Array(n); for (let i = 0; i < n; i++) bits[i] = (bin.charCodeAt(i >> 3) >> (i & 7)) & 1; return bits; };
+let libCache = null;
+const libEntries = () => libCache ||= S.glyphLib.filter(e => e.size === CFG.glyph.size).map(e => ({ label: e.label, bits: unb64(e.bits, e.size * e.size) }));
+function matchGlyph(bits) {
+  const N = CFG.glyph.size; const best = {};
+  for (const e of libEntries()) { const s = sim(bits, e.bits, N); if (!(e.label in best) || s > best[e.label]) best[e.label] = s; }
+  const ranked = Object.entries(best).sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) return { label: null, score: 0, second: 0 };
+  return { label: ranked[0][0], score: ranked[0][1], second: ranked[1] ? ranked[1][1] : 0 };
+}
+function readMarker(m, red) {
+  m.digits = m.groups.map(g => { const bits = g.bits || (g.bits = glyphBitmap(g, red)); return { g, bits, ...matchGlyph(bits) }; });
+  const good = d => d.label !== null && d.score >= CFG.glyph.matchMin && d.score - d.second >= CFG.glyph.ambiguity;
+  const digits = m.digits.filter(d => d.label !== '-');   // '-' = labelled "not a digit" (ignored)
+  m.conf = digits.length ? Math.min(...digits.map(d => d.score)) : 0;
+  m.readOk = digits.length >= 1 && digits.length <= 2 && digits.every(good);
+  m.autoNum = m.readOk ? parseInt(digits.map(d => d.label).join(''), 10) : null;
+  const corr = S.review.corrections[m.key];
+  m.num = corr !== undefined ? corr : m.autoNum; m.corrected = corr !== undefined;
+}
+function clusterUnknown() {
+  const N = CFG.glyph.size; const clusters = [];
+  for (const m of S.markers) for (const d of m.digits) {
+    if (d.label !== null && d.score >= CFG.glyph.matchMin && d.score - d.second >= CFG.glyph.ambiguity) continue;
+    let best = null, bs = 0; for (const c of clusters) { const s = sim(d.bits, c.bits, N); if (s > bs) { bs = s; best = c; } }
+    if (best && bs >= CFG.glyph.clusterMin) best.members.push({ m, d }); else clusters.push({ bits: d.bits, members: [{ m, d }], guess: d.label });
+  }
+  return clusters.sort((a, b) => b.members.length - a.members.length);
+}
+function addToLibrary(label, bitsList) {
+  for (const bits of bitsList) S.glyphLib.push({ label, bits: b64(bits), size: CFG.glyph.size });
+  libCache = null; LS.set('fra.glyphLib', S.glyphLib);
+}
+
+/* =========================================================================
+   === [TABLE] =============================================================
+   Row start = a line whose first word is a 1-2 digit number sitting in the
+   number column. Following lines (indented to the text column, close below)
+   are continuation lines. Works across pages; stops at endRe.
+   ========================================================================= */
+async function parseTable(pages) {
+  const titleRe = new RegExp(CFG.table.titleRe, 'i'), endRe = new RegExp(CFG.table.endRe, 'i');
+  const numRe = /^(\d{1,2})\.?(?:\s|$)/;
+  const all = []; for (const pn of pages) all.push({ pn, lines: await getLines(pn), inf: await pageInfo(pn) });
+  // number column x = most common x of lines starting with a number
+  const xs = []; for (const P of all) for (const L of P.lines) if (numRe.test(L.items[0].str.trim()) || numRe.test(L.text)) xs.push(Math.round(L.items[0].x / 2) * 2);
+  const freq = {}; xs.forEach(x => freq[x] = (freq[x] || 0) + 1);
+  const x0 = +Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
+  const tol = CFG.table.numColTol;
+  const isStart = L => Math.abs(L.items[0].x - x0) <= tol && numRe.test(L.text);
+  const c2 = []; for (const P of all) for (const L of P.lines) if (isStart(L)) { const t = L.items[0].str.trim(); const second = /^\d{1,2}\.?$/.test(t) ? L.items[1] : L.items[0]; if (second && second !== L.items[0]) c2.push(second.x); }
+  const col2 = c2.length ? median(c2) : x0 + 20;
+  const rows = new Map(); const dups = []; let header = null; let started = false, ended = false; let lastRow = null;
+  for (const P of all) {
+    if (ended) break;
+    let active = !started ? false : true; let pageRows = [];
+    for (let li = 0; li < P.lines.length; li++) {
+      const L = P.lines[li];
+      if (!started) { if (titleRe.test(L.text)) { started = true; active = true; } continue; }
+      if (!active) continue;
+      if (endRe.test(L.text) && rows.size) { ended = true; break; }
+      if (titleRe.test(L.text)) continue;
+      if (isStart(L)) {
+        const n = parseInt(L.text.match(numRe)[1], 10);
+        if (!header && li > 0 && !rows.size) { const H = P.lines[li - 1]; if (!titleRe.test(H.text)) header = { page: P.pn, rect: [H.x - 4, H.top - 3, Math.max(H.right, P.inf.w * 0.9) + 4, H.bottom + 3], text: H.text }; }
+        const row = { n, page: P.pn, lines: [L], text: L.text.replace(numRe, '').trim() };
+        if (rows.has(n)) dups.push({ n, page: P.pn }); else rows.set(n, row);
+        pageRows.push(row); lastRow = row; continue;
+      }
+      if (lastRow && lastRow.page === P.pn) {
+        const prev = lastRow.lines[lastRow.lines.length - 1];
+        if (L.x >= col2 - tol && L.top - prev.bottom < Math.max(L.h, prev.h) * 1.6) { lastRow.lines.push(L); lastRow.text += ' ' + L.text; }
+      }
+    }
+    // row rectangles: from this row's top to next row's top on the same page
+    const right = Math.max(...P.lines.filter(l => l.x >= x0 - tol).map(l => l.right), x0 + 100);
+    pageRows.forEach((r, k) => {
+      const top = r.lines[0].top - r.lines[0].h * 0.35; const last = r.lines[r.lines.length - 1];
+      const next = pageRows[k + 1]; const bottom = next ? next.lines[0].top - next.lines[0].h * 0.35 : last.bottom + last.h * 0.45;
+      r.rect = [x0 - 6, top, Math.min(right + 6, P.inf.w), Math.max(bottom, last.bottom + 1)];
+    });
+  }
+  return { rows, dups, header, meta: { x0, col2, started, ended, pages } };
+}
+
+/* =========================================================================
+   === [PHOTOS] ============================================================
+   ========================================================================= */
+async function parsePhotos(pages) {
+  const re = new RegExp(CFG.photo.captionRe, 'i'); const photos = [], noise = [];
+  for (const pn of pages) {
+    const lines = await getLines(pn); let prevBottom = 0;
+    for (const L of lines) {
+      const m = L.text.match(re);
+      if (m) { photos.push({ id: m[1] + (m[2] || '').toLowerCase(), n: parseInt(m[1], 10), letter: (m[2] || '').toLowerCase(), caption: L.text, desc: (m[3] || '').trim(), page: pn, capRect: [L.x, L.top, L.right, L.bottom], prevBottom }); prevBottom = L.bottom; }
+      else if (/photo/i.test(L.text)) noise.push({ page: pn, text: L.text.slice(0, 80) });
+    }
+  }
+  return { photos, noise };
+}
+async function photoRect(ph) {
+  const inf = await pageInfo(ph.page); const c = ph.capRect;
+  let img = null;
+  try { const sc = await opScan(ph.page, { wantPaths: false }); let bestGap = Infinity;
+    for (const b of sc.images) { const gap = c[1] - b[3]; const ov = Math.min(b[2], c[2] + 200) - Math.max(b[0], c[0] - 200); if (gap > -5 && gap < bestGap && ov > 0 && b[3] > ph.prevBottom - 2) { bestGap = gap; img = b; } }
+    if (!img && sc.images.length) { // no image directly above the caption: take the nearest image on the page
+      const cx = (c[0] + c[2]) / 2, cy = (c[1] + c[3]) / 2; img = sc.images.reduce((best, b) => { const d = Math.hypot((b[0] + b[2]) / 2 - cx, (b[1] + b[3]) / 2 - cy); return !best || d < best.d ? { d, b } : best; }, null).b; } } catch { /* ignore */ }
+  const r = img ? unionBox(img, c) : [Math.min(c[0], inf.w * 0.08), Math.max(ph.prevBottom, inf.h * 0.03), Math.max(c[2], inf.w * 0.92), c[3]];
+  return [Math.max(0, r[0] - 6), Math.max(0, r[1] - 6), Math.min(inf.w, r[2] + 6), Math.min(inf.h, r[3] + 6)];
+}
+
+/* =========================================================================
+   === [SECTIONS] ==========================================================
+   ========================================================================= */
+async function detectSections(progress) {
+  const n = S.numPages; const titleRe = new RegExp(CFG.table.titleRe, 'i'); const capRe = new RegExp(CFG.photo.captionRe, 'i');
+  const photoPages = [], titlePages = [];
+  for (let pn = 1; pn <= n; pn++) {
+    const lines = await getLines(pn); progress(pn / n * 0.45, `Reading text ${pn}/${n}`);
+    if (lines.some(l => capRe.test(l.text))) photoPages.push(pn);
+    if (lines.some(l => titleRe.test(l.text))) titlePages.push(pn);
+  }
+  // table: from the first title page that yields rows, keep pages that contribute rows
+  let tablePages = [];
+  for (const start of titlePages) {
+    const range = []; for (let p = start; p <= Math.min(n, start + CFG.table.maxPages - 1); p++) range.push(p);
+    const t = await parseTable(range);
+    if (t.rows.size) { tablePages = [...new Set([...t.rows.values()].map(r => r.page))]; break; }
+  }
+  // drawings: scan the remaining pages for red circle markers
+  const skip = new Set([...photoPages, ...tablePages]); const drawPages = []; const others = [];
+  for (let pn = 1; pn <= n; pn++) if (!skip.has(pn)) others.push(pn);
+  for (let k = 0; k < others.length; k++) {
+    const pn = others[k]; progress(0.45 + 0.55 * (k + 1) / others.length, `Scanning drawings ${k + 1}/${others.length}`);
+    try { const sc = await opScan(pn); const d = await detectPage(pn, sc); if (d.markers.length) drawPages.push(pn); else sc.red = []; } catch (e) { console.warn('scan failed', pn, e); }
+  }
+  return { table: tablePages.sort((a, b) => a - b), drawings: drawPages, photos: photoPages };
+}
+
+/* =========================================================================
+   === [ANALYSIS] ==========================================================
+   ========================================================================= */
+async function analyse(progress = () => { }) {
+  const t = await parseTable(S.sections.table);
+  S.rows = t.rows; S.dupRows = t.dups; S.header = t.header; S.tableMeta = t.meta;
+  S.markers = []; S.pageDet = {};
+  for (let k = 0; k < S.sections.drawings.length; k++) {
+    const pn = S.sections.drawings[k]; progress(k / S.sections.drawings.length, `Reading markers on page ${pn}`);
+    const sc = await opScan(pn); const d = await detectPage(pn, sc); S.pageDet[pn] = d;
+    for (const m of d.markers) { readMarker(m, sc.red); S.markers.push(m); }
+  }
+  const p = await parsePhotos(S.sections.photos); S.photos = p.photos; S.photoNoise = p.noise;
+  if (!S.selfTest) try { CUSTOM.afterAnalyse(S); } catch (e) { console.error('CUSTOM.afterAnalyse failed', e); }
+  rebuildFindings();
+}
+function rebuildFindings() {
+  const F = new Map(); const get = n => { if (!F.has(n)) F.set(n, { n, row: S.rows.get(n) || null, markers: [], photos: [] }); return F.get(n); };
+  for (const n of S.rows.keys()) get(n);
+  for (const m of S.markers) if (m.num !== null && m.num !== undefined) get(m.num).markers.push(m);
+  for (const ph of S.photos) get(ph.n).photos.push(ph);
+  for (const f of F.values()) { f.markers.sort((a, b) => a.page - b.page || a.y - b.y || a.x - b.x); f.photos.sort((a, b) => a.letter.localeCompare(b.letter)); }
+  S.findings = F; S.order = [...F.keys()].sort((a, b) => a - b);
+  computeIssues();
+}
+const STOP = new Set('with from that this have been into onto over under near below above their there were will which where when some each also very more most only other than then they them your item items area areas general view showing shows show photo photograph'.split(' '));
+function keyWords(t) { const out = new Set(); for (let w of String(t || '').toLowerCase().split(/[^a-z]+/)) { if (w.length < 4 || STOP.has(w)) continue; w = w.replace(/(ing|ed|es|s)$/, m => w.length - m.length >= 4 ? '' : m); out.add(w); } return out; }
+function computeIssues() {
+  const iss = []; const add = (level, n, text, extra = {}) => iss.push({ level, n, text, ...extra });
+  for (const f of S.findings.values()) {
+    if (f.row && !f.markers.length) add('err', f.n, `Finding ${f.n} is in Table 3.1 but not found on any drawing`);
+    if (!f.row && f.markers.length) add('err', f.n, `Finding ${f.n} is on the drawings (${f.markers.length}×) but not in Table 3.1`);
+    if (!f.row && !f.markers.length && f.photos.length) add('err', f.n, `Photograph ${f.photos.map(p => p.id).join(', ')} refers to finding ${f.n}, which is not in Table 3.1`);
+    if (f.row && !f.photos.length && S.sections.photos.length) add('warn', f.n, `Finding ${f.n} has no photograph`);
+    if (f.photos.length) {
+      const ids = f.photos.map(p => p.id); const dup = ids.filter((x, i) => ids.indexOf(x) !== i);
+      if (dup.length) add('warn', f.n, `Duplicate photograph number ${[...new Set(dup)].join(', ')}`);
+      const letters = [...new Set(f.photos.map(p => p.letter))].sort();
+      if (letters.includes('') && letters.length > 1) add('warn', f.n, `Photographs for ${f.n} mix lettered and unlettered numbers`);
+      const ls = letters.filter(Boolean); if (ls.length) { const max = ls[ls.length - 1].charCodeAt(0); const missing = []; for (let c = 97; c <= max; c++) if (!ls.includes(String.fromCharCode(c))) missing.push(f.n + String.fromCharCode(c)); if (missing.length) add('warn', f.n, `Photograph sequence gap: missing ${missing.join(', ')}`); }
+    }
+  }
+  if (CFG.photo.captionCheck) for (const f of S.findings.values()) {
+    if (!f.row) continue; const a = keyWords(f.row.text);
+    for (const ph of f.photos) { const b = keyWords(ph.desc); if (a.size && b.size && ![...b].some(w => a.has(w))) add('warn', f.n, `Photograph ${ph.id} caption "${ph.desc.slice(0, 50)}" shares no words with Table 3.1 item ${f.n} — check it is the right photo`); }
+  }
+  for (const d of S.dupRows) add('err', d.n, `Finding ${d.n} appears more than once in Table 3.1 (again on page ${d.page})`);
+  for (const m of S.markers) if (m.num === null || m.num === undefined) add('warn', null, `Unreadable marker on page ${m.page} — click it to identify`, { marker: m });
+    else if (m.num < 1 || m.num > 99) add('warn', m.num, `Marker reads as ${m.num} (outside 1–99) on page ${m.page}`, { marker: m });
+  const nums = [...S.rows.keys()].sort((a, b) => a - b);
+  if (nums.length) { const gaps = []; for (let k = nums[0]; k <= nums[nums.length - 1]; k++) if (!S.rows.has(k)) gaps.push(k); if (gaps.length) add('info', null, `Table 3.1 numbering skips: ${gaps.join(', ')}`); }
+  if (!S.selfTest) try { CUSTOM.extraChecks(S, (l, n, t) => add(l, n, t, { custom: true })); } catch (e) { add('info', null, 'CUSTOM.extraChecks failed: ' + e.message, { custom: true }); }
+  S.issues = iss;
+  const badge = document.getElementById('issueBadge'); const c = iss.filter(i => i.level !== 'info').length; badge.hidden = !c || !S.readyForReview; badge.textContent = c;
+}
+
+/* =========================================================================
+   === [RENDER] ============================================================
+   ========================================================================= */
+const renderCache = new Map(); // pn -> {scale, canvas}
+async function renderPage(pn, scale) {
+  const c = renderCache.get(pn); if (c && c.scale >= scale - 1e-6) { renderCache.delete(pn); renderCache.set(pn, c); return c; }
+  const page = await S.pdf.getPage(pn); const vp = page.getViewport({ scale });
+  const cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+  const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  await page.render({ canvasContext: ctx, canvas: cv, viewport: vp }).promise;
+  const e = { scale, canvas: cv }; renderCache.set(pn, e);
+  while (renderCache.size > 6) renderCache.delete(renderCache.keys().next().value);
+  return e;
+}
+async function cropCanvas(pn, rect, scale) {
+  const { canvas, scale: s } = await renderPage(pn, scale);
+  const [x0, y0, x1, y1] = rect; const w = Math.max(1, Math.round((x1 - x0) * s)), h = Math.max(1, Math.round((y1 - y0) * s));
+  const out = document.createElement('canvas'); out.width = w; out.height = h;
+  out.getContext('2d').drawImage(canvas, Math.round(x0 * s), Math.round(y0 * s), w, h, 0, 0, w, h); return out;
+}
+
+/* =========================================================================
+   === [VIEWER] ============================================================
+   ========================================================================= */
+const V = { pane: document.getElementById('drawPane'), stage: document.getElementById('stage'), canvas: document.getElementById('pageCanvas'), svg: document.getElementById('overlay'), page: null, s: 1, tx: 0, ty: 0, w: 1, h: 1, token: 0, showAll: false, dbg: false };
+function applyView() { V.stage.style.transform = `translate(${V.tx}px,${V.ty}px) scale(${V.s})`; }
+function fitView() { const W = V.pane.clientWidth, H = V.pane.clientHeight; V.s = Math.min(W / V.w, H / V.h) * 0.97; V.tx = (W - V.w * V.s) / 2; V.ty = (H - V.h * V.s) / 2; applyView(); }
+async function showPage(pn) {
+  if (V.page === pn) return; V.page = pn; const tok = ++V.token;
+  const inf = await pageInfo(pn); V.w = inf.w; V.h = inf.h;
+  V.stage.style.width = inf.w + 'px'; V.stage.style.height = inf.h + 'px';
+  V.svg.setAttribute('width', inf.w); V.svg.setAttribute('height', inf.h); V.svg.setAttribute('viewBox', `0 0 ${inf.w} ${inf.h}`);
+  V.canvas.style.width = inf.w + 'px'; V.canvas.style.height = inf.h + 'px';
+  const dpr = window.devicePixelRatio || 1;
+  const low = Math.min(2, (Math.min(V.pane.clientWidth / inf.w, V.pane.clientHeight / inf.h) || 1) * dpr * 1.2);
+  const hiCap = Math.min(4, 8000 / Math.max(inf.w, inf.h), Math.sqrt(36e6 / (inf.w * inf.h)));
+  const draw = (e) => { if (tok !== V.token) return; V.canvas.width = e.canvas.width; V.canvas.height = e.canvas.height; V.canvas.getContext('2d').drawImage(e.canvas, 0, 0); };
+  draw(await renderPage(pn, low)); drawOverlay();
+  setTimeout(async () => { if (tok !== V.token) return; draw(await renderPage(pn, hiCap)); }, 60);
+}
+function focusMarker(m) {
+  const W = V.pane.clientWidth, H = V.pane.clientHeight; const fit = Math.min(W / V.w, H / V.h) * 0.97;
+  if (CFG.view.autoZoom) V.s = Math.max(fit, Math.min(fit * 14, CFG.view.markerPx / m.r));
+  V.tx = W / 2 - m.x * V.s; V.ty = H / 2 - m.y * V.s; applyView();
+}
+function drawOverlay() {
+  const svg = V.svg; svg.innerHTML = ''; if (!V.page) return; const ns = 'http://www.w3.org/2000/svg';
+  V.pane.classList.toggle('showall', V.showAll);
+  const f = S.findings.get(S.cur); const curM = f && f.markers[S.loc];
+  if (V.dbg) { const sc = S.scans.get(V.page); if (sc) for (const sp of sc.red) { const b = sp.bbox; const r = document.createElementNS(ns, 'rect'); r.setAttribute('x', b[0]); r.setAttribute('y', b[1]); r.setAttribute('width', Math.max(.3, b[2] - b[0])); r.setAttribute('height', Math.max(.3, b[3] - b[1])); r.setAttribute('class', 'dbg-sp'); svg.appendChild(r); }
+    const d = S.pageDet?.[V.page]; if (d) for (const m of d.markers) for (const g of m.groups) { const b = g.b; const r = document.createElementNS(ns, 'rect'); r.setAttribute('x', b[0]); r.setAttribute('y', b[1]); r.setAttribute('width', b[2] - b[0]); r.setAttribute('height', b[3] - b[1]); r.setAttribute('class', 'dbg-c'); svg.appendChild(r); } }
+  for (const m of S.markers) {
+    if (m.page !== V.page) continue;
+    const c = document.createElementNS(ns, 'circle'); c.setAttribute('cx', m.x); c.setAttribute('cy', m.y); c.setAttribute('r', m.r * 1.18);
+    let cls = 'mk'; if (m.num === null || m.num === undefined) cls += ' unread'; if (S.review.locs[m.key]) cls += ' done'; if (f && m.num === f.n) cls += ' sel'; if (m === curM) cls += ' cur';
+    c.setAttribute('class', cls); c.addEventListener('click', ev => { ev.stopPropagation(); onMarkerClick(m, ev.shiftKey); });
+    const t = document.createElementNS(ns, 'title'); t.textContent = (m.num ?? '?') + (m.corrected ? ' (corrected)' : '') + ` · confidence ${(m.conf * 100).toFixed(0)}%`; c.appendChild(t);
+    svg.appendChild(c);
+    if (m === curM) { const p = document.createElementNS(ns, 'circle'); p.setAttribute('cx', m.x); p.setAttribute('cy', m.y); p.setAttribute('r', m.r * 1.18); p.setAttribute('class', 'pulse'); svg.appendChild(p); }
+  }
+}
+// pan / zoom
+{
+  let drag = null;
+  V.pane.addEventListener('pointerdown', e => { if (e.target.closest('#drawBtns')) return; drag = { x: e.clientX, y: e.clientY, tx: V.tx, ty: V.ty, moved: false, id: e.pointerId }; });
+  V.pane.addEventListener('pointermove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 3) { drag.moved = true; try { V.pane.setPointerCapture(drag.id); } catch { } } if (!drag.moved) return; V.tx = drag.tx + dx; V.ty = drag.ty + dy; applyView(); });
+  V.pane.addEventListener('pointerup', () => { drag = null; });
+  V.pane.addEventListener('wheel', e => { e.preventDefault(); const r = V.pane.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top; const k = Math.exp(-e.deltaY * 0.0015); const ns = Math.max(0.05, Math.min(V.s * k, 60)); V.tx = mx - (mx - V.tx) * ns / V.s; V.ty = my - (my - V.ty) * ns / V.s; V.s = ns; applyView(); }, { passive: false });
+}
+
+/* =========================================================================
+   === [UI] ================================================================
+   ========================================================================= */
+const $ = id => document.getElementById(id);
+const toast = (msg, ms = 2200) => { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); };
+const openModal = id => $(id).classList.add('open'); const closeModal = id => $(id).classList.remove('open');
+document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => b.closest('.modal').classList.remove('open')));
+
+async function selectFinding(n, loc = 0) {
+  if (!S.readyForReview) return; if (!S.findings.has(n)) { toast(`Finding ${n} not found in table, drawings or photos`); return; }
+  S.cur = n; S.loc = loc; $('fnum').value = n; saveDoc();
+  const f = S.findings.get(n);
+  renderChips(f); renderStrip(f); renderPhotos(f); updateLoc(f);
+  const m = f.markers[S.loc];
+  if (m) { await showPage(m.page); drawOverlay(); focusMarker(m); $('drawInfo').textContent = `Page ${m.page} · finding ${n} · location ${S.loc + 1} of ${f.markers.length}`; }
+  else { drawOverlay(); $('drawInfo').textContent = `Finding ${n} has no marker on the drawings` + (V.page ? ` (showing page ${V.page})` : ''); }
+  $('verifyBtn').classList.toggle('on', !!S.review.verified[n]);
+}
+function updateLoc(f) {
+  const m = f.markers[S.loc]; const done = f.markers.filter(x => S.review.locs[x.key]).length;
+  $('locLabel').textContent = f.markers.length ? `loc ${S.loc + 1} / ${f.markers.length}` + (done ? ` · ${done}✓` : '') : 'no location';
+  $('prevL').disabled = S.loc <= 0; $('nextL').disabled = S.loc >= f.markers.length - 1;
+  $('tickBtn').disabled = !m; $('tickBtn').classList.toggle('on', !!(m && S.review.locs[m.key]));
+}
+// Space: tick this location and move on (last location → finding verified → next finding)
+function tickAndNext() {
+  const f = S.findings.get(S.cur); if (!f) return; const m = f.markers[S.loc];
+  if (m) S.review.locs[m.key] = true;
+  if (m && S.loc < f.markers.length - 1) { saveDoc(); return selectFinding(S.cur, S.loc + 1); }
+  if (f.markers.every(x => S.review.locs[x.key])) S.review.verified[f.n] = true;
+  saveDoc(); const i = S.order.indexOf(S.cur); if (i < S.order.length - 1) selectFinding(S.order[i + 1]); else { selectFinding(S.cur, S.loc); toast('Last finding reached'); }
+}
+function renderChips(f) {
+  const chips = [];
+  chips.push(f.row ? `<span class="chip ok">in table</span>` : `<span class="chip err">not in table</span>`);
+  chips.push(f.markers.length ? `<span class="chip ok">${f.markers.length} location${f.markers.length > 1 ? 's' : ''}</span>` : `<span class="chip err">not on drawings</span>`);
+  chips.push(f.photos.length ? `<span class="chip ok">${f.photos.length} photo${f.photos.length > 1 ? 's' : ''}</span>` : `<span class="chip warn">no photo</span>`);
+  if (S.review.notes[f.n]) chips.push(`<span class="chip" title="${esc(S.review.notes[f.n])}">note</span>`);
+  $('chips').innerHTML = chips.join('');
+}
+async function renderStrip(f) {
+  const meta = $('stripMeta'), imgs = $('stripImgs');
+  const pages = [...new Set(f.markers.map(m => m.page))];
+  meta.innerHTML = `<div class="big">${f.n}</div><div>${f.row ? `Table 3.1 · p.${f.row.page}` : '<b style="color:var(--err)">Not in Table 3.1</b>'}</div><div>${pages.length ? 'Drawing p.' + pages.join(', ') : ''}</div>`;
+  imgs.innerHTML = '';
+  if (!f.row) { imgs.innerHTML = `<div id="stripMsg">Finding ${f.n} is not listed in Table 3.1.</div>`; return; }
+  const dpr = window.devicePixelRatio || 1; const scale = Math.min(4, Math.max(1.5, imgs.clientWidth * dpr / Math.max(1, f.row.rect[2] - f.row.rect[0])));
+  const tok = (renderStrip.tok = (renderStrip.tok || 0) + 1);
+  try {
+    const parts = [];
+    if (S.header) parts.push(await cropCanvas(S.header.page, [f.row.rect[0], S.header.rect[1], f.row.rect[2], S.header.rect[3]], scale));
+    parts.push(await cropCanvas(f.row.page, f.row.rect, scale));
+    if (tok !== renderStrip.tok) return;
+    imgs.innerHTML = '';
+    const totalH = parts.reduce((a, c) => a + c.height, 0), maxW = Math.max(...parts.map(c => c.width));
+    const z = Math.min((imgs.clientWidth - 4) / maxW, Math.max(0.15, (imgs.clientHeight - 6) / totalH));   // fit height, never wider than the strip
+    parts.forEach((c, i) => { c.style.width = (c.width * z) + 'px'; if (i === 0 && parts.length > 1) c.style.opacity = '.75'; imgs.appendChild(c); });
+  } catch (e) { imgs.textContent = f.row.text; }
+}
+async function renderPhotos(f) {
+  const list = $('photoList'); const tok = (renderPhotos.tok = (renderPhotos.tok || 0) + 1);
+  const pane = $('photoPane'); pane.querySelector('h3').textContent = `Photos for finding ${f.n} (${f.photos.length})`;
+  if (!f.photos.length) { list.innerHTML = `<div class="muted small">${S.sections.photos.length ? 'No photograph references this finding.' : 'No photo pages set (see Sections).'}</div>`; return; }
+  list.innerHTML = '';
+  for (const ph of f.photos) {
+    const card = document.createElement('div'); card.className = 'photo';
+    card.innerHTML = `<div class="cap"><b>Photograph ${esc(ph.id)}</b> · p.${ph.page}<br>${esc(ph.desc)}</div>`; list.appendChild(card);
+    card.addEventListener('click', () => openPhoto(ph));
+    try { const rect = ph.rect || (ph.rect = await photoRect(ph)); const c = await cropCanvas(ph.page, rect, 1.6); if (tok !== renderPhotos.tok) return; card.prepend(c); } catch (e) { console.warn(e); }
+  }
+}
+async function openPhoto(ph) {
+  $('mPhotoTitle').textContent = `Photograph ${ph.id} — page ${ph.page}`; $('mPhotoBody').innerHTML = '<div class="muted">Rendering…</div>'; openModal('mPhoto');
+  const c = await cropCanvas(ph.page, ph.rect || await photoRect(ph), 3); c.style.maxWidth = '100%'; c.style.maxHeight = '78vh'; $('mPhotoBody').innerHTML = ''; $('mPhotoBody').appendChild(c);
+  const b = document.createElement('div'); b.innerHTML = `<p>${esc(ph.caption)}</p><button>Show whole page</button>`; b.querySelector('button').onclick = async () => { const p = await renderPage(ph.page, 2); const cc = await cropCanvas(ph.page, [0, 0, (await pageInfo(ph.page)).w, (await pageInfo(ph.page)).h], 2); cc.style.maxWidth = '100%'; $('mPhotoBody').innerHTML = ''; $('mPhotoBody').appendChild(cc); }; $('mPhotoBody').appendChild(b);
+}
+let mkEditing = null;
+async function onMarkerClick(m, forceEdit = false) {
+  if (m.num !== null && m.num !== undefined && S.findings.has(m.num)) { const f = S.findings.get(m.num); const idx = f.markers.indexOf(m); await selectFinding(m.num, Math.max(0, idx)); }
+  if (m.num === null || m.num === undefined || forceEdit) {
+    mkEditing = m; const body = $('mMarkerBody'); body.innerHTML = `<p>Page ${m.page}. Read as: <b>${m.autoNum ?? 'unreadable'}</b>${m.corrected ? ` · corrected to <b>${m.num}</b>` : ''} (confidence ${(m.conf * 100).toFixed(0)}%).</p><div id="mkCrop"></div><p>Correct number: <input id="mkVal" type="number" min="1" max="99" style="width:90px" value="${m.num ?? ''}"></p><p class="small muted">Tip: shift-click any marker to correct it. Corrections are saved for this document only. To fix the reading everywhere, re-label the digit in Settings → Digit library.</p>`;
+    openModal('mMarker'); const c = await cropCanvas(m.page, [m.x - m.r * 2, m.y - m.r * 2, m.x + m.r * 2, m.y + m.r * 2], 6); c.style.width = '160px'; $('mkCrop').appendChild(c); setTimeout(() => $('mkVal').focus(), 50);
+  }
+}
+$('mkSave').onclick = () => { const v = parseInt($('mkVal').value, 10); if (!mkEditing || !(v >= 1 && v <= 99)) return toast('Enter a number 1–99'); S.review.corrections[mkEditing.key] = v; mkEditing.num = v; mkEditing.corrected = true; closeModal('mMarker'); rebuildFindings(); saveDoc(); selectFinding(v, Math.max(0, S.findings.get(v).markers.indexOf(mkEditing))); };
+$('mkClear').onclick = () => { if (!mkEditing) return; delete S.review.corrections[mkEditing.key]; mkEditing.num = mkEditing.autoNum; mkEditing.corrected = false; closeModal('mMarker'); rebuildFindings(); saveDoc(); drawOverlay(); };
+
+// navigation
+const stepFinding = d => { if (!S.order.length) return; let i = S.order.indexOf(S.cur); i = i < 0 ? 0 : Math.max(0, Math.min(S.order.length - 1, i + d)); selectFinding(S.order[i]); };
+const stepLoc = d => { const f = S.findings.get(S.cur); if (!f) return; const l = S.loc + d; if (l >= 0 && l < f.markers.length) selectFinding(S.cur, l); };
+$('prevF').onclick = () => stepFinding(-1); $('nextF').onclick = () => stepFinding(1);
+$('prevL').onclick = () => stepLoc(-1); $('nextL').onclick = () => stepLoc(1);
+$('fnum').addEventListener('keydown', e => { if (e.key === 'Enter') { const n = parseInt(e.target.value, 10); if (n) selectFinding(n); e.target.blur(); } });
+$('fitBtn').onclick = fitView; $('zoomMk').onclick = () => { const f = S.findings.get(S.cur); const m = f && f.markers[S.loc]; if (m) focusMarker(m); };
+$('allMkBtn').onclick = () => { V.showAll = !V.showAll; $('allMkBtn').classList.toggle('primary', V.showAll); drawOverlay(); };
+$('tickBtn').onclick = () => { const f = S.findings.get(S.cur); const m = f && f.markers[S.loc]; if (!m) return; if (S.review.locs[m.key]) delete S.review.locs[m.key]; else S.review.locs[m.key] = true; saveDoc(); updateLoc(f); drawOverlay(); };
+$('verifyBtn').onclick = () => { if (S.cur == null) return; S.review.verified[S.cur] = !S.review.verified[S.cur]; if (!S.review.verified[S.cur]) delete S.review.verified[S.cur]; $('verifyBtn').classList.toggle('on', !!S.review.verified[S.cur]); saveDoc(); };
+$('noteBtn').onclick = () => { if (S.cur == null) return; const v = prompt(`Note for finding ${S.cur}:`, S.review.notes[S.cur] || ''); if (v === null) return; if (v.trim()) S.review.notes[S.cur] = v.trim(); else delete S.review.notes[S.cur]; saveDoc(); renderChips(S.findings.get(S.cur)); };
+$('photosBtn').onclick = () => { $('main').classList.toggle('nophotos'); setTimeout(() => { const f = S.findings.get(S.cur); const m = f && f.markers[S.loc]; if (m) focusMarker(m); }, 30); };
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,textarea,select') || document.querySelector('.modal.open')) { if (e.key === 'Escape') document.querySelectorAll('.modal.open').forEach(m => { if (m.id !== 'mSetup') m.classList.remove('open'); }); return; }
+  const k = e.key;
+  if (k === ' ') { e.preventDefault(); tickAndNext(); } else if (k === 'ArrowRight') stepLoc(1); else if (k === 'ArrowLeft') stepLoc(-1);
+  else if (k === 'ArrowDown' || k === 'PageDown') { e.preventDefault(); stepFinding(1); } else if (k === 'ArrowUp' || k === 'PageUp') { e.preventDefault(); stepFinding(-1); }
+  else if (k === 'v' || k === 'V') $('verifyBtn').click(); else if (k === 'f' || k === 'F') fitView(); else if (k === 'z' || k === 'Z') $('zoomMk').click(); else if (k === 'p' || k === 'P') $('photosBtn').click();
+  else if (/^[0-9]$/.test(k)) { $('fnum').value = ''; $('fnum').focus(); }
+});
+// resizers
+function dragResize(handle, onMove) { handle.addEventListener('pointerdown', e => { handle.setPointerCapture(e.pointerId); const mv = ev => onMove(ev); const up = () => { handle.removeEventListener('pointermove', mv); handle.removeEventListener('pointerup', up); if (S.cur != null) renderStrip(S.findings.get(S.cur)); }; handle.addEventListener('pointermove', mv); handle.addEventListener('pointerup', up); }); }
+dragResize($('stripHandle'), e => { const top = $('tb').getBoundingClientRect().bottom; document.documentElement.style.setProperty('--strip-h', Math.max(40, Math.min(window.innerHeight * 0.6, e.clientY - top)) + 'px'); });
+dragResize($('vHandle'), e => { const w = window.innerWidth - e.clientX; document.documentElement.style.setProperty('--photo-w', Math.max(160, Math.min(window.innerWidth * 0.7, w)) + 'px'); });
+
+// summary
+let sumTab = 'findings';
+document.querySelectorAll('#mSummary [data-tab]').forEach(b => b.onclick = () => { sumTab = b.dataset.tab; document.querySelectorAll('#mSummary [data-tab]').forEach(x => x.classList.toggle('on', x === b)); renderSummary(); });
+$('onlyProblems').onchange = renderSummary;
+$('summaryBtn').onclick = () => { if (!S.readyForReview) return; renderSummary(); openModal('mSummary'); };
+function findingProblems(n) { return S.issues.filter(i => i.n === n && i.level !== 'info'); }
+function renderSummary() {
+  const only = $('onlyProblems').checked; const body = $('summaryBody');
+  const nV = Object.keys(S.review.verified).length;
+  if (sumTab === 'findings') {
+    let h = `<p class="small muted">${S.rows.size} findings in Table 3.1 · ${S.markers.length} markers on ${S.sections.drawings.length} drawing page(s) · ${S.photos.length} photographs · ${nV} verified</p><table class="grid"><tr><th>#</th><th>Table 3.1</th><th>Locations</th><th>Photos</th><th>Problems</th><th>✓</th></tr>`;
+    for (const n of S.order) { const f = S.findings.get(n); const pr = findingProblems(n); if (only && !pr.length) continue;
+      h += `<tr class="click" data-n="${n}"><td><b>${n}</b></td><td>${f.row ? esc(f.row.text.slice(0, 70)) + (f.row.text.length > 70 ? '…' : '') : '<span class="chip err">missing</span>'}</td><td>${f.markers.length ? f.markers.length + (f.markers.some(m => S.review.locs[m.key]) ? ` <span class="chip ok">${f.markers.filter(m => S.review.locs[m.key]).length}✓</span>` : '') + ' <span class="muted small">(p.' + [...new Set(f.markers.map(m => m.page))].join(',') + ')</span>' : '<span class="chip err">0</span>'}</td><td>${f.photos.map(p => p.id).join(', ') || '<span class="chip warn">none</span>'}</td><td>${pr.map(p => `<span class="chip ${p.level}">${esc(p.text.replace(/^Finding \d+ /, ''))}</span>`).join('')}</td><td>${S.review.verified[n] ? '✓' : ''}</td></tr>`; }
+    body.innerHTML = h + '</table>';
+  } else {
+    const list = S.issues.filter(i => !only || i.level !== 'info');
+    body.innerHTML = list.length ? `<table class="grid"><tr><th>Level</th><th>Issue</th></tr>${list.map((i, k) => `<tr class="click" data-i="${k}"><td><span class="chip ${i.level}">${i.level === 'err' ? 'error' : i.level === 'warn' ? 'check' : 'info'}</span></td><td>${esc(i.text)}</td></tr>`).join('')}</table>` : '<p>No issues found.</p>';
+    body.querySelectorAll('[data-i]').forEach(tr => tr.onclick = async () => { const i = list[+tr.dataset.i]; closeModal('mSummary'); if (i.marker) { if (i.marker.num != null && S.findings.has(i.marker.num)) await selectFinding(i.marker.num, S.findings.get(i.marker.num).markers.indexOf(i.marker)); else { await showPage(i.marker.page); drawOverlay(); focusMarker(i.marker); onMarkerClick(i.marker); } } else if (i.n != null) selectFinding(i.n); });
+  }
+  body.querySelectorAll('[data-n]').forEach(tr => tr.onclick = () => { closeModal('mSummary'); selectFinding(+tr.dataset.n); });
+}
+function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500); }
+const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+$('exportCsv').onclick = () => {
+  const rows = [['Finding', 'In Table 3.1', 'Table text', 'Locations', 'Locations checked', 'Drawing pages', 'Photos', 'Problems', 'Verified', 'Note']];
+  for (const n of S.order) { const f = S.findings.get(n); rows.push([n, f.row ? 'yes' : 'NO', f.row?.text || '', f.markers.length, f.markers.filter(m => S.review.locs[m.key]).length, [...new Set(f.markers.map(m => m.page))].join(' '), f.photos.map(p => p.id).join(' '), findingProblems(n).map(p => p.text).join(' | '), S.review.verified[n] ? 'yes' : '', S.review.notes[n] || '']); }
+  download(S.fileName.replace(/\.pdf$/i, '') + '_review.csv', rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
+};
+$('exportHtml').onclick = () => {
+  const d = new Date().toLocaleString();
+  let h = `<!DOCTYPE html><meta charset="utf-8"><title>Review — ${esc(S.fileName)}</title><style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;width:100%;font-size:12px}td,th{border:1px solid #ccc;padding:4px;vertical-align:top;text-align:left}.err{color:#c62828}.warn{color:#b26b00}</style><h2>Findings review — ${esc(S.fileName)}</h2><p>${d} · ${S.rows.size} findings in table · ${S.markers.length} markers · ${S.photos.length} photographs · ${Object.keys(S.review.verified).length} verified</p><h3>Issues</h3><ul>${S.issues.map(i => `<li class="${i.level}">${esc(i.text)}</li>`).join('') || '<li>None</li>'}</ul><h3>Findings</h3><table><tr><th>#</th><th>Table 3.1</th><th>Locations</th><th>Photos</th><th>Verified</th><th>Note</th></tr>`;
+  for (const n of S.order) { const f = S.findings.get(n); h += `<tr><td>${n}</td><td>${f.row ? esc(f.row.text) : '<b class="err">Not in table</b>'}</td><td>${f.markers.length}</td><td>${f.photos.map(p => p.id).join(', ')}</td><td>${S.review.verified[n] ? '✓' : ''}</td><td>${esc(S.review.notes[n] || '')}</td></tr>`; }
+  download(S.fileName.replace(/\.pdf$/i, '') + '_review.html', h + '</table>', 'text/html');
+};
+
+// settings
+const SETTING_FIELDS = [
+  ['red.hueTol', 'Red: hue tolerance (degrees from pure red)'], ['red.satMin', 'Red: minimum saturation (0–1)'], ['red.valMin', 'Red: minimum brightness (0–1)'],
+  ['circle.minR', 'Circle: min radius (pt)'], ['circle.maxR', 'Circle: max radius (pt)'], ['circle.roundTol', 'Circle: roundness tolerance (0.16 = 16%)'], ['circle.minPts', 'Circle: min points on outline'], ['circle.bandLo', 'Circle: keep radii ≥ this × median'], ['circle.bandHi', 'Circle: keep radii ≤ this × median'],
+  ['glyph.matchMin', 'Digits: minimum match score (0–1)'], ['glyph.ambiguity', 'Digits: required lead over 2nd-best digit'], ['glyph.clusterMin', 'Digits: grouping similarity for teaching'],
+  ['table.titleRe', 'Table title pattern (regex)'], ['table.endRe', 'Table end pattern (regex)'], ['table.numColTol', 'Table: number column tolerance (pt)'], ['table.maxPages', 'Table: max pages to scan'],
+  ['photo.captionRe', 'Photo caption pattern (regex: 1 number, 2 letter, 3 description)'], ['photo.captionCheck', 'Flag photo captions sharing no words with the table entry (true/false)'],
+  ['markers.mode', 'Marker reading mode: auto / vector / raster'], ['view.markerPx', 'Zoom: marker radius on screen (px)'], ['view.autoZoom', 'Zoom to each marker when navigating (true/false)']
+];
+const getPath = (o, p) => p.split('.').reduce((a, k) => a?.[k], o);
+const setPath = (o, p, v) => { const ks = p.split('.'); const last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; };
+function renderSettings() {
+  let h = '<table class="grid">' + SETTING_FIELDS.map(([p, label]) => { const v = getPath(CFG, p); return `<tr><td style="width:45%">${label}<div class="small muted">${p}</div></td><td><input type="text" data-p="${p}" value="${esc(v)}" style="width:100%"></td></tr>`; }).join('') + '</table>';
+  const counts = {}; S.glyphLib.forEach(e => counts[e.label] = (counts[e.label] || 0) + 1);
+  h += `<h4>Digit library</h4><p class="small">${S.glyphLib.length} stored shapes: ${Object.entries(counts).sort().map(([l, c]) => `<b>${l === '-' ? 'ignored' : l}</b>×${c}`).join(' · ') || 'empty'}. The library is saved in this browser and reused for every report. Export it to share with colleagues (they import it once).</p><div id="libView" class="glyphs"></div><p><button id="libClear">Clear digit library</button> <button id="reteach">Re-teach digits for this document</button></p>`;
+  $('settingsBody').innerHTML = h;
+  const view = $('libView'); const N = CFG.glyph.size;
+  S.glyphLib.forEach((e, idx) => { if (e.size !== N) return; const card = document.createElement('div'); card.className = 'gcard'; card.appendChild(bitsCanvas(unb64(e.bits, N), N, 2)); card.insertAdjacentHTML('beforeend', `<span style="font-size:20px;font-weight:700">${e.label === '-' ? 'ignore' : e.label}</span><button data-del="${idx}" title="Remove this shape">✕</button>`); view.appendChild(card); });
+  view.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { S.glyphLib.splice(+b.dataset.del, 1); libCache = null; LS.set('fra.glyphLib', S.glyphLib); renderSettings(); });
+  $('libClear').onclick = () => { if (confirm('Remove every stored digit shape?')) { S.glyphLib = []; libCache = null; LS.set('fra.glyphLib', []); renderSettings(); } };
+  $('reteach').onclick = async () => { closeModal('mSettings'); if (S.pdf) { for (const m of S.markers) for (const d of m.digits) d.score = 0; await teachStep(true); } };
+}
+$('settingsBtn').onclick = () => { renderSettings(); openModal('mSettings'); };
+$('setApply').onclick = async () => {
+  const next = structuredClone(CFG);
+  for (const inp of document.querySelectorAll('#settingsBody [data-p]')) { const p = inp.dataset.p; const old = getPath(DEFAULTS, p); let v = inp.value; if (typeof old === 'number') v = parseFloat(v); else if (typeof old === 'boolean') v = v === 'true'; if (typeof old === 'number' && isNaN(v)) return toast('Not a number: ' + p); if (typeof old === 'string') { try { new RegExp(v); } catch { return toast('Invalid pattern: ' + p); } } setPath(next, p, v); }
+  const sizeChanged = next.glyph.size !== CFG.glyph.size; CFG = next; LS.set('fra.settings', diffFrom(BASE(), CFG)); libCache = null;
+  closeModal('mSettings'); if (sizeChanged) toast('Digit size changed: library shapes of the old size are ignored');
+  if (S.pdf) { S.scans.clear(); await runAnalysis(); }
+};
+$('setReset').onclick = () => { if (!confirm('Reset all settings to defaults?')) return; CFG = BASE(); LS.set('fra.settings', {}); renderSettings(); };
+function diffFrom(a, b) { const o = {}; for (const k in b) { if (typeof b[k] === 'object' && b[k] && !Array.isArray(b[k])) { const d = diffFrom(a[k] || {}, b[k]); if (Object.keys(d).length) o[k] = d; } else if (a[k] !== b[k]) o[k] = b[k]; } return o; }
+$('libExport').onclick = () => download('digit_library.json', JSON.stringify({ app: 'findings-review-assist', version: APP_VERSION, settings: diffFrom(BASE(), CFG), glyphLib: S.glyphLib }, null, 1), 'application/json');
+$('libImport').onclick = () => $('libFile').click();
+$('libFile').onchange = async e => { const f = e.target.files[0]; if (!f) return; try { const j = JSON.parse(await f.text()); if (Array.isArray(j.glyphLib)) { S.glyphLib = S.glyphLib.concat(j.glyphLib); libCache = null; LS.set('fra.glyphLib', S.glyphLib); } if (j.settings && confirm('Also import the settings in this file?')) { CFG = deepMerge(BASE(), j.settings); LS.set('fra.settings', j.settings); } toast('Imported'); renderSettings(); if (S.pdf) await runAnalysis(); } catch (err) { toast('Could not read that file'); } e.target.value = ''; };
+function bitsCanvas(bits, N, z) { const c = document.createElement('canvas'); c.width = N; c.height = N; c.style.width = N * z + 'px'; c.style.height = N * z + 'px'; const ctx = c.getContext('2d'); const im = ctx.createImageData(N, N); for (let i = 0; i < N * N; i++) { const v = bits[i] ? 0 : 255; im.data[i * 4] = bits[i] ? 200 : 255; im.data[i * 4 + 1] = v; im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 255; } ctx.putImageData(im, 0, 0); return c; }
+
+// diagnostics
+$('diagBtn').onclick = () => { $('diagText').value = buildDiagnostics(); openModal('mDiag'); };
+$('diagCopy').onclick = async () => { const t = $('diagText'); t.select(); try { await navigator.clipboard.writeText(t.value); } catch { document.execCommand('copy'); } toast('Diagnostics copied'); };
+$('dbgOverlay').onchange = e => { V.dbg = e.target.checked; drawOverlay(); };
+
+/* =========================================================================
+   === [DIAGNOSTICS] =======================================================
+   ========================================================================= */
+function buildDiagnostics() {
+  const L = []; const p = s => L.push(s);
+  p(`FINDINGS REVIEW ASSIST diagnostics — app ${APP_VERSION}, pdf.js ${pdfjs?.version}`);
+  if (S.readyForReview) p(healthLine());
+  p(`Browser: ${navigator.userAgent}`);
+  if (!S.pdf) { p('No document loaded.'); return L.join('\n'); }
+  p(`Document: ${S.numPages} pages. Sections — table: [${fmtPages(S.sections.table)}] drawings: [${fmtPages(S.sections.drawings)}] photos: [${fmtPages(S.sections.photos)}]`);
+  if (S.detected) p(`Auto-detected — table: [${fmtPages(S.detected.table)}] drawings: [${fmtPages(S.detected.drawings)}] photos: [${fmtPages(S.detected.photos)}]`);
+  p(`CUSTOM.settings: ${JSON.stringify(CUSTOM.settings)}`); p(`Settings changed in this browser: ${JSON.stringify(diffFrom(BASE(), CFG))}`);
+  p(''); p('--- DRAWINGS ---');
+  for (const pn of S.sections.drawings) {
+    const sc = S.scans.get(pn); const d = S.pageDet?.[pn]; const inf = S.info.get(pn);
+    if (!sc) { p(`p${pn}: not scanned`); continue; }
+    const cols = Object.entries(sc.colors).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([c, n]) => `${c}${isRed(hexToRgb(c)) ? '(red)' : ''}×${n}`).join(' ');
+    p(`p${pn}: size ${inf?.w.toFixed(0)}×${inf?.h.toFixed(0)}pt, ops ${sc.opCount}, painted paths ${sc.paths}, red sub-paths ${sc.red.length}, red text ops ${sc.redText}, images ${sc.images.length}`);
+    p(`   colours: ${cols}`);
+    if (d) { const ms = d.markers; const unread = ms.filter(m => m.num == null).length; const gcount = {}; ms.forEach(m => gcount[m.groups.length] = (gcount[m.groups.length] || 0) + 1);
+      p(`   mode ${d.mode}, circles found ${d.circles}, distinct rings ${d.rings}, empty rings ${d.empty}, rejected by size ${d.rejected}, markers ${ms.length} (median radius ${d.medR.toFixed(2)}pt), unread ${unread}, digit-groups per marker ${JSON.stringify(gcount)}`);
+      p(`   readings: ${ms.slice(0, 40).map(m => (m.num ?? '?') + (m.readOk ? '' : `[${(m.conf * 100).toFixed(0)}]`)).join(' ')}${ms.length > 40 ? ' …' : ''}`); }
+    if (sc.red.length) { const s = sc.red.slice(0, 5).map(sp => `${sp.paint}/${sp.pts.length}pts/${(sp.bbox[2] - sp.bbox[0]).toFixed(1)}×${(sp.bbox[3] - sp.bbox[1]).toFixed(1)}${sp.closed ? '/closed' : ''}`); p(`   first red sub-paths: ${s.join('; ')}`); }
+  }
+  const nonDraw = [...S.scans.entries()].filter(([pn, sc]) => !S.sections.drawings.includes(pn) && sc.red && sc.red.length).slice(0, 6);
+  if (nonDraw.length) p(`Other pages with red paths: ${nonDraw.map(([pn, sc]) => `p${pn}(${sc.red.length})`).join(' ')}`);
+  const counts = {}; S.glyphLib.forEach(e => counts[e.label] = (counts[e.label] || 0) + 1);
+  p(`Digit library: ${S.glyphLib.length} shapes ${JSON.stringify(counts)}`);
+  p(''); p('--- TABLE 3.1 ---');
+  const m = S.tableMeta || {}; p(`title found: ${m.started}, end marker hit: ${m.ended}, number column x=${m.x0}, text column x=${(+m.col2 || 0).toFixed(1)}, rows ${S.rows.size}, duplicates ${S.dupRows.length}`);
+  if (S.header) p(`header: "${S.header.text.slice(0, 100)}"`);
+  const rs = [...S.rows.values()]; if (rs.length) { p(`numbers: ${rs.map(r => r.n).join(' ')}`); rs.slice(0, 3).concat(rs.slice(-2)).forEach(r => p(`   row ${r.n} (p${r.page}, ${r.lines.length} lines): ${r.text.slice(0, 110)}`)); }
+  for (const pn of S.sections.table.slice(0, 2)) { const ls = S.lines.get(pn) || []; p(`p${pn} first lines (x: text): ${ls.slice(0, 8).map(l => `${l.x.toFixed(0)}: ${l.text.slice(0, 50)}`).join(' | ')}`); }
+  p(''); p('--- PHOTOS ---');
+  p(`captions matched: ${S.photos.length}; examples: ${S.photos.slice(0, 4).map(x => `"${x.caption.slice(0, 50)}"`).join(', ')}`);
+  if (S.photoNoise.length) p(`lines mentioning "photo" that did NOT match: ${S.photoNoise.slice(0, 6).map(x => `p${x.page}: "${x.text}"`).join(' | ')}`);
+  p(''); p('--- CHECKS ---'); p(`errors ${S.issues.filter(i => i.level === 'err').length}, checks ${S.issues.filter(i => i.level === 'warn').length}`);
+  S.issues.slice(0, 25).forEach(i => p(`   [${i.level}] ${i.text}`));
+  return L.join('\n');
+}
+
+/* =========================================================================
+   === [HEALTH] ============================================================
+   Plain-language check of how well detection went, with short codes the
+   user can read out (e.g. "D4(3) P2"). Codes are listed in COPILOT_GUIDE.md;
+   keep them stable — add new codes, don't renumber.
+   ========================================================================= */
+function healthCheck() {
+  const H = []; const add = (code, level, title, fix = '') => H.push({ code, level, title, fix });
+  const tm = S.tableMeta || {}; const nums = [...S.rows.keys()].sort((a, b) => a - b);
+  if (!S.sections.table.length) add('T1', 'bad', 'No Table 3.1 pages set', 'Open Sections and enter the table pages.');
+  else if (!tm.started) add('T1', 'bad', `Table title not found on pages ${fmtPages(S.sections.table)}`, 'Check the Sections range includes the title page, or adjust Settings → table.titleRe.');
+  else if (!S.rows.size) add('T2', 'bad', 'Table title found but no rows read', 'The number column was not recognised. See Diagnostics → TABLE first lines; adjust table.numColTol.');
+  else add('T', 'ok', `Table 3.1: ${S.rows.size} rows (${nums[0]}–${nums[nums.length - 1]}) on pages ${fmtPages(S.sections.table)}`);
+  if (S.dupRows.length) add('T3', 'warn', `Number repeated in Table 3.1: ${S.dupRows.map(d => d.n).join(', ')}`, 'Check the report — or a row was split in two.');
+  if (nums.length) { const gaps = []; for (let k = nums[0]; k <= nums[nums.length - 1]; k++) if (!S.rows.has(k)) gaps.push(k); if (gaps.length) add('T4', 'warn', `Table numbering skips ${gaps.slice(0, 12).join(', ')}${gaps.length > 12 ? '…' : ''}`, 'May be correct (deleted items) or a row was missed / merged — check the strip for neighbouring rows.'); }
+  const det = S.pageDet || {}; const dp = S.sections.drawings;
+  if (!dp.length) add('D1', 'bad', 'No drawing pages set or detected', 'Open Sections and enter the drawing pages. If they are right, see Diagnostics → colours.');
+  else {
+    const empty = dp.filter(pn => !(det[pn]?.markers.length)); if (empty.length) add('D2', 'bad', `No markers found on drawing page(s) ${fmtPages(empty)}`, 'See Diagnostics for those pages: colours / red sub-paths / circles found.');
+    const ras = dp.filter(pn => det[pn]?.mode === 'raster'); if (ras.length) add('D3', 'warn', `Image-based reading used on page(s) ${fmtPages(ras)}`, 'Works, but check "All markers" on those pages: circles touching other red lines can be missed.');
+    const unread = S.markers.filter(m => m.autoNum == null && !m.corrected).length; if (unread) add('D4', 'warn', `${unread} marker(s) could not be read`, 'Teach the missing digit (Settings → Re-teach digits) or click each one to type its number.');
+    const odd = S.markers.filter(m => { const n = (m.digits || []).filter(d => d.label !== '-').length; return n === 0 || n > 2; }).length; if (odd) add('D5', 'warn', `${odd} marker(s) split into 0 or 3+ digit pieces`, 'Turn on Diagnostics → detection overlay to see how digits are split.');
+    const low = S.markers.filter(m => m.readOk && m.conf < CFG.glyph.matchMin + 0.08).length; if (low) add('D6', 'warn', `${low} reading(s) with low confidence`, 'Spot-check them (hover a circle to see confidence) or re-teach that digit.');
+    const rej = dp.reduce((a, pn) => a + (det[pn]?.rejected || 0), 0); if (rej) add('D8', 'warn', `${rej} circle(s) ignored for being an unusual size`, 'If real markers are missing, widen circle.bandLo / circle.bandHi.');
+    if (!empty.length) add('D', 'ok', `Drawings: ${S.markers.length} markers on ${dp.length} page(s)`);
+  }
+  const corr = Object.keys(S.review.corrections).length; if (corr) add('D7', 'info', `${corr} marker(s) corrected by hand in this document`);
+  if (!S.sections.photos.length) add('P1', 'bad', 'No photograph pages set or detected', 'Open Sections and enter the photo pages; if set, check photo.captionRe.');
+  else if (!S.photos.length) add('P2', 'bad', 'Photo pages set but no captions recognised', 'Diagnostics → PHOTOS shows lines that mention "photo"; adjust photo.captionRe to match them.');
+  else add('P', 'ok', `Photos: ${S.photos.length} captions on ${S.sections.photos.length} page(s)`);
+  if (S.photos.length && S.photoNoise.length) add('P3', 'warn', `${S.photoNoise.length} line(s) mention "photo" but are not recognised as captions`, 'Usually harmless (headings). If photos are missing, compare those lines with photo.captionRe.');
+  if (S.untaught) add('L1', 'warn', `${S.untaught} digit shape(s) not taught`, 'Settings → Re-teach digits for this document.');
+  else add('L', 'ok', `Digit library: ${S.glyphLib.length} shapes`);
+  return H;
+}
+function healthLine(H = healthCheck()) {
+  const groups = ['T', 'D', 'P', 'L']; const parts = [];
+  for (const g of groups) { const probs = H.filter(h => h.code[0] === g && h.code.length > 1 && h.level !== 'info'); parts.push(probs.length ? probs.map(h => h.code + (h.title.match(/^(\d+)/) ? `(${h.title.match(/^(\d+)/)[1]})` : '')).join(' ') : g + '✓'); }
+  return 'Health: ' + parts.join(' ');
+}
+function updateHealthDot(H = healthCheck()) { const d = $('healthDot'); d.className = H.some(h => h.level === 'bad') ? 'bad' : H.some(h => h.level === 'warn') ? 'warn' : 'ok'; }
+function showHealth() {
+  const H = healthCheck(); updateHealthDot(H); const icon = { ok: '✅', warn: '⚠️', bad: '❌', info: 'ℹ️' };
+  $('healthBody').innerHTML = `<div class="hline" id="hline">${esc(healthLine(H))}</div><p class="small muted">Problems found by the checks (missing findings etc.) are in Summary → Issues. This screen is about whether the app read the report properly. To get help, read out or copy the line above.</p>` +
+    H.map(h => `<div class="hrow"><span class="code">${h.code}</span><span>${icon[h.level]}</span><div>${esc(h.title)}${h.fix ? `<div class="fix">${esc(h.fix)}</div>` : ''}</div></div>`).join('');
+  openModal('mHealth');
+}
+$('healthBtn').onclick = () => { if (S.readyForReview) showHealth(); };
+$('healthCopy').onclick = async () => { const t = healthLine() + '\n' + healthCheck().map(h => `${h.code} ${h.level}: ${h.title}`).join('\n'); try { await navigator.clipboard.writeText(t); toast('Copied'); } catch { toast('Copy not allowed — select the text instead'); } };
+document.addEventListener('click', e => { const b = e.target.closest('#tb button'); if (b) b.blur(); });
+
+/* =========================================================================
+   === [SELFTEST] ==========================================================
+   Runs the whole pipeline on sample_report_synthetic.pdf with factory
+   settings and a built-in digit library, in both reading modes, and
+   compares with known answers. Your settings, digit library and saved
+   reviews are not touched. COPILOT: after changing code, the user runs this;
+   if it fails, the change broke something. Only update SELFTEST_EXPECT if
+   the sample PDF itself is regenerated.
+   ========================================================================= */
+const SELFTEST_LIB = [{"label":"1","bits":"AAAAAAAAAAAAAAAAAAAAAACAAQAAwAEAAOABAADgAQAA8AEAALABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAA+B8AAPgfAADwDwAAAAAAAAAAAAAAAAA=","size":32},{"label":"1","bits":"AAAAAAAAAAAAAAAAAAAAAACAAQAAwAEAAOABAADgAQAA8AEAALABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAA+B8AAPgfAADwDwAAAAAAAAAAAAAAAAA=","size":32},{"label":"1","bits":"AAAAAAAAAAAAAAAAAAAAAACAAQAAwAEAAOABAADgAQAA8AEAALABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAAgAEAAIABAACAAQAA+B8AAPgfAADwDwAAAAAAAAAAAAAAAAA=","size":32},{"label":"2","bits":"AAAAAAAAAAAAAAAAAAADAADwDwAA+D8AAD48AAAOcAAAB+AAAAfgAAAAwAAAAMAAAADAAAAAwAAAAOAAAABwAAAAeAAAABwAAAAOAAAABwAAgAMAAMABAADwAAAAeAAAADwAAAAeAAAA//8AAP//AAD+fwAAAAAAAAAAAAAAAAA=","size":32},{"label":"2","bits":"AAAAAAAAAAAAAAAAAAADAADwDwAA+D8AAD48AAAOcAAAB+AAAAfgAAAAwAAAAMAAAADAAAAAwAAAAOAAAADwAAAAeAAAABwAAAAOAAAABwAAgAMAAMABAADwAAAAeAAAADwAAAAeAAAA/38AAP9/AAD+fwAAAAAAAAAAAAAAAAA=","size":32},{"label":"2","bits":"AAAAAAAAAAAAAAAAAIABAAD4DwAA/B8AAB48AAAOcAAAB2AAAAPgAAAA4AAAAMAAAADgAAAA4AAAAOAAAABwAAAAOAAAABwAAAAOAAAABwAAwAMAAOABAADwAAAAeAAAADwAAAAeAAAA//8AAP//AAD+fwAAAAAAAAAAAAAAAAA=","size":32},{"label":"4","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA4AAAAPAAAADwAAgA8AAMANAADADQAA4AwAAHAMAABwDAAAOAwAABgMAAAcDAAADgwAAAYMAAD//wAA//8AAAJOAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"4","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA4AAAAPAAAADwAAgA8AAMANAADADQAA4AwAAHAMAABwDAAAOAwAABgMAAAcDAAADgwAAAYMAAD//wAA//8AAAJOAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"4","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA4AAAAPAAAADwAAgA8AAMANAADADQAA4AwAAHAMAABwDAAAOAwAABgMAAAcDAAADgwAAAYMAAD//wAA//8AAAJOAAAADAAAAAwAAAAMAAAADAAAAAwAAAAMAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"5","bits":"AAAAAAAAAAAAAAAAAPw/AAD+fwAA/n8AAAYAAAAGAAAABgAAAAcAAAAHAAAABwAAAOMHAAD7HwAA/z8AAB94AAAOcAAAAOAAAADgAAAAwAAAAMAAAADAAAAA4AAABuAAAA5wAAA8OAAA/D8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"5","bits":"AAAAAAAAAAAAAAAAAPwfAAD+PwAA/j8AAAYAAAAGAAAABgAAAAcAAAAHAAAABwAAAOMHAAD7HwAA/z8AAB94AAAOcAAAAOAAAADgAAAAwAAAAMAAAADAAAAA4AAABuAAAA5wAAA8OAAA/D8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"5","bits":"AAAAAAAAAAAAAAAAAPw/AAD+fwAA/n8AAAYAAAAGAAAABgAAAAcAAAAHAAAABwAAAOMHAAD7HwAA/z8AAB94AAAOcAAAAOAAAADgAAAAwAAAAMAAAADAAAAA4AAABuAAAA5wAAA8OAAA/D8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"3","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAOOAAABDAAAABwAAAAcAAAADAAAAA4AAAAOAAAgB4AAMAPAADADwAAAB4AAAA4AAAAOAAAADAAAABwAAAAcAAABDAAAAw4AAA8HAAA+B8AAPAHAADAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"3","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAOOAAABDAAAABwAAAAcAAAADAAAAA4AAAAOAAAgB4AAMAPAADADwAAAB4AAAA4AAAAOAAAADAAAABwAAAAcAAABDAAAAw4AAA8HAAA+B8AAPAHAADAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"3","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAOOAAABDAAAABwAAAAcAAAADAAAAA4AAAAOAAAgB4AAMAPAADADwAAAB4AAAA4AAAAOAAAADAAAABwAAAAcAAABDAAAAw4AAA8HAAA+B8AAPAHAADAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"6","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA8AAIAHAADAAwAA4AEAAPAAAABwAAAAOAAAAPgHAAD8HwAA/D8AAB54AAAOcAAAB+AAAAfgAAAHwAAAA8AAAAPAAAAH4AAAB+AAAA5wAAA+fAAA+B8AAPAPAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"6","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA8AAIAHAADAAwAA4AEAAPAAAABwAAAAOAAAAPgHAAD8HwAA/D8AAB54AAAOcAAAB+AAAAfgAAAHwAAAA8AAAAPAAAAH4AAAB+AAAA5wAAA+fAAA+B8AAPAPAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"6","bits":"AAAAAAAAAAAAAAAAAAAEAAAADgAAAA8AAIAHAADAAwAA4AEAAPAAAABwAAAAOAAAAPgHAAD8HwAA/D8AAB54AAAOcAAAB+AAAAfgAAAHwAAAA8AAAAPAAAAH4AAAB+AAAA5wAAA+fAAA+B8AAPAPAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"8","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAcOAAADnAAAA5wAAAOcAAADnAAAA5wAAAcOAAAfD8AAPAPAADwDwAAfD4AABw4AAAOcAAADnAAAA5wAAAOcAAADnAAABw4AAA8PAAA+B8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"8","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAcOAAADnAAAA5wAAAOcAAADnAAAA5wAAAcOAAAfD8AAPAPAADwDwAAfD4AABw4AAAOcAAADnAAAA5wAAAOcAAADnAAABw4AAA8PAAA+B8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"8","bits":"AAAAAAAAAAAAAAAAAMADAADwDwAA+B8AADw8AAAcOAAADnAAAA5wAAAOcAAADnAAAA5wAAAcOAAAfD8AAPAPAADwDwAAfD4AABw4AAAOcAAADnAAAA5wAAAOcAAADnAAABw4AAA8PAAA+B8AAPAPAADAAwAAAAAAAAAAAAAAAAA=","size":32},{"label":"9","bits":"AAAAAAAAAAAAAAAAAIABAADwDwAA+B8AAD48AAAOcAAAB+AAAAfgAAADwAAAA8AAAAPgAAAH4AAAB+AAAA5wAAAeeAAA/D8AAPg/AADgHwAAABwAAAAOAAAADwAAgAcAAMADAADgAQAA8AAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"9","bits":"AAAAAAAAAAAAAAAAAIABAADwDwAA+B8AAD48AAAOcAAAB+AAAAfgAAADwAAAA8AAAAPgAAAH4AAAB+AAAA5wAAAeeAAA/D8AAPg/AADgHwAAABwAAAAOAAAADwAAgAcAAMADAADgAQAA8AAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"9","bits":"AAAAAAAAAAAAAAAAAIABAADwDwAA+B8AAD48AAAOcAAAB+AAAAfgAAADwAAAA8AAAAPgAAAH4AAAB+AAAA5wAAAeeAAA/D8AAPg/AADgHwAAABwAAAAOAAAADwAAgAcAAMADAADgAQAA8AAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"0","bits":"AAAAAAAAAAAAAAAAAIABAAD4HwAA/n8AAP//AIA//AHAB+AD4APAB+ABgAfwAAAP8AAAD/AAAA9wAAAOeAAAHngAAB5wAAAO8AAAD/AAAA/wAAAP4AGAB+ADwAfAB+ADgD/8AQD//wAA/n8AAPgfAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"0","bits":"AAAAAAAAAAAAAAAAAIABAAD4HwAA/n8AAP//AIA//AHAB+AD4APAB+ABgAfwAAAP8AAAD/AAAA9wAAAOeAAAHngAAB5wAAAO8AAAD/AAAA/wAAAP4AGAB+ADwAfAB+ADgD/8AQD//wAA/n8AAPgfAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"0","bits":"AAAAAAAAAAAAAAAAAIABAAD4HwAA/n8AAP//AIA//AHAB+AD4APAB+ABgAfwAAAP8AAAD/AAAA9wAAAOeAAAHngAAB5wAAAO8AAAD/AAAA/wAAAP4AGAB+ADwAfAB+ADgD/8AQD//wAA/n8AAPgfAACAAQAAAAAAAAAAAAAAAAA=","size":32},{"label":"7","bits":"AAAAAAAAAAAAAAAAAP5/AAD/fwAA//8AAADgAAAAYAAAAHAAAAAwAAAAOAAAABgAAAAcAAAAHAAAAAwAAAAOAAAABgAAAAcAAAADAACAAwAAgAEAAIABAADAAQAAwAAAAOAAAABgAAAAcAAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"7","bits":"AAAAAAAAAAAAAAAAAP5/AAD/fwAA//8AAADgAAAAYAAAAHAAAAAwAAAAOAAAABgAAAAcAAAAHAAAAAwAAAAOAAAABgAAAAcAAAADAACAAwAAgAEAAIABAADAAQAAwAAAAOAAAABgAAAAcAAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32},{"label":"7","bits":"AAAAAAAAAAAAAAAAAP5/AAD/fwAA//8AAADgAAAAYAAAAHAAAAAwAAAAOAAAABgAAAAcAAAAHAAAAAwAAAAOAAAABgAAAAcAAAADAACAAwAAgAEAAIABAADAAQAAwAAAAOAAAABgAAAAcAAAAHAAAAAAAAAAAAAAAAAAAAAAAAA=","size":32}];
+const SELFTEST_EXPECT = {
+  pages: 65, table: '4-5', drawings: '7-9', photos: '11-62', rows: 60, photos_n: 104,
+  markersByPage: { 7: '1,2,3,3,4,5,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,61', 8: '5,12,12,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40', 9: '41,42,43,44,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60' },
+  issues: [
+    'err|Finding 7 is in Table 3.1 but not found on any drawing',
+    'err|Finding 61 is on the drawings (1×) but not in Table 3.1',
+    'err|Photograph 75a refers to finding 75, which is not in Table 3.1',
+    'warn|Photograph sequence gap: missing 5b',
+    'warn|Finding 12 has no photograph',
+    'warn|Photograph 5a caption "Spalling soffit" shares no words with Table 3.1 item 5 — check it is the right photo',
+    'warn|Photograph 5c caption "Spalling soffit detail" shares no words with Table 3.1 item 5 — check it is the right photo'
+  ],
+  row8: 'East facade Corroded balustrade fixings, surface rust evident at base plates and Medium requires treatment.'
+};
+async function runSelfTest(file) {
+  const keep = { CFG, lib: S.glyphLib }; const R = []; const t0 = performance.now();
+  const check = (name, got, exp) => R.push({ name, ok: String(got) === String(exp), got: String(got), exp: String(exp) });
+  showProgress('Self-test');
+  try {
+    S.selfTest = true; CFG = structuredClone(DEFAULTS); S.glyphLib = SELFTEST_LIB.slice(); libCache = null;
+    await loadDoc(file);
+    const E = SELFTEST_EXPECT;
+    check('Page count', S.numPages, E.pages);
+    const det = await detectSections(setProgress); S.detected = det; S.sections = structuredClone(det);
+    check('Detect: Table 3.1 pages', fmtPages(det.table), E.table); check('Detect: drawing pages', fmtPages(det.drawings), E.drawings); check('Detect: photo pages', fmtPages(det.photos), E.photos);
+    for (const mode of ['vector', 'raster']) {
+      CFG.markers.mode = mode; S.scans.clear(); libCache = null;
+      await analyse((f, m) => setProgress(f, `[${mode}] ${m}`));
+      const byPage = {}; for (const pn of S.sections.drawings) byPage[pn] = S.markers.filter(m => m.page === pn).map(m => m.num ?? '?').sort((a, b) => a - b).join(',');
+      for (const pn in E.markersByPage) check(`[${mode}] markers read on page ${pn}`, byPage[pn], E.markersByPage[pn]);
+      check(`[${mode}] unread markers`, S.markers.filter(m => m.num == null).length, 0);
+      if (mode === 'vector') {
+        check('Table 3.1 rows', S.rows.size, E.rows); check('Row 8 text (multi-line row)', S.rows.get(8)?.text, E.row8);
+        check('Photographs found', S.photos.length, E.photos_n);
+        const got = S.issues.filter(i => !i.custom && i.level !== 'info').map(i => i.level + '|' + i.text).sort(); const exp = [...E.issues].sort();
+        for (const x of exp) check('Check raised: ' + x.split('|')[1].slice(0, 70), got.includes(x), true);
+        const extra = got.filter(x => !exp.includes(x)); extra.slice(0, 8).forEach(x => check('Unexpected check: ' + x.split('|')[1].slice(0, 70), false, true)); if (extra.length > 8) check(`…and ${extra.length - 8} more unexpected checks`, false, true);
+        check('Health line', healthLine(), 'Health: T✓ D✓ P✓ L✓');
+      }
+    }
+  } catch (e) { console.error(e); R.push({ name: 'Ran without an error', ok: false, got: String(e && (e.message || e)), exp: '' }); }
+  finally { CFG = keep.CFG; S.glyphLib = keep.lib; libCache = null; S.selfTest = false; await closeDoc(); }
+  const ok = R.every(r => r.ok); const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  openModal('mSetup'); setup.title.textContent = ok ? `Self-test PASSED (${R.length} checks, ${secs}s)` : `Self-test FAILED — ${R.filter(r => !r.ok).length} of ${R.length} checks`;
+  setup.body.innerHTML = `<p>${ok ? '✅ The app reads the sample report exactly as expected, in both reading modes.' : '❌ Something changed. If this follows a Copilot edit, give Copilot the failed lines below and ask it to fix the regression without changing SELFTEST_EXPECT.'}</p>
+    <table class="grid"><tr><th></th><th>Check</th><th>Got</th><th>Expected</th></tr>${R.filter(r => !ok ? !r.ok : true).map(r => `<tr><td>${r.ok ? '✅' : '❌'}</td><td>${esc(r.name)}</td><td class="small">${esc(r.got.slice(0, 120))}</td><td class="small">${r.ok ? '' : esc(r.exp.slice(0, 120))}</td></tr>`).join('')}</table>`;
+  setup.foot.innerHTML = `<span class="small muted" style="flex:1">App ${APP_VERSION} · pdf.js ${pdfjs?.version}</span><button id="stCopy">Copy result</button><button id="stDone" class="primary">Open a report…</button>`;
+  $('stCopy').onclick = async () => { try { await navigator.clipboard.writeText(`Self-test ${ok ? 'PASSED' : 'FAILED'} — app ${APP_VERSION}\n` + R.filter(r => !r.ok || ok).map(r => `${r.ok ? 'OK ' : 'FAIL'} ${r.name} | got: ${r.got} | expected: ${r.exp}`).join('\n')); toast('Copied'); } catch { toast('Copy not allowed'); } };
+  $('stDone').onclick = () => $('fileIn').click();
+  window.__FRA.lastSelfTest = { ok, R };
+}
+$('selfTestBtn').onclick = () => { closeModal('mDiag'); if (!S.pdf || confirm('The self-test closes the open report. Continue?')) $('stFile').click(); };
+
+/* =========================================================================
+   SETUP FLOW: open → detect sections → confirm → analyse → teach digits
+   ========================================================================= */
+const setup = { body: $('setupBody'), foot: $('setupFoot'), title: $('setupTitle') };
+function setProgress(f, msg) { const b = document.querySelector('#progress div'); if (b) b.style.width = (f * 100).toFixed(1) + '%'; const m = $('progMsg'); if (m) m.textContent = msg; }
+function showProgress(title) { openModal('mSetup'); setup.title.textContent = title; setup.body.innerHTML = `<div id="progress"><div></div></div><div id="progMsg" class="muted small"></div>`; setup.foot.innerHTML = ''; }
+async function loadDoc(file) {
+  pdfjs = await pdfjsReady; OPN = Object.fromEntries(Object.entries(pdfjs.OPS).map(([k, v]) => [v, k]));
+  const data = new Uint8Array(await file.arrayBuffer());
+  await closeDoc();
+  S.pdf = await pdfjs.getDocument({ data, isEvalSupported: false, disableFontFace: false }).promise;
+  S.fileName = file.name; S.numPages = S.pdf.numPages; S.fp = (S.pdf.fingerprints && S.pdf.fingerprints[0]) || (file.name + ':' + file.size);
+}
+async function closeDoc() {
+  if (S.pdf) { try { await S.pdf.destroy(); } catch { } }
+  Object.assign(S, { pdf: null, info: new Map(), lines: new Map(), scans: new Map(), markers: [], photos: [], photoNoise: [], rows: new Map(), dupRows: [], header: null, tableMeta: {}, pageDet: {}, findings: new Map(), order: [], issues: [], cur: null, loc: 0, readyForReview: false, detected: null, untaught: 0, sections: { table: [], drawings: [], photos: [] }, review: { verified: {}, notes: {}, corrections: {}, locs: {} } });
+  renderCache.clear(); V.page = null; V.canvas.width = 1; V.canvas.height = 1; V.svg.innerHTML = ''; V.stage.style.width = '0px';
+  $('stripMeta').innerHTML = ''; $('stripImgs').innerHTML = ''; $('photoList').innerHTML = '–'; $('chips').innerHTML = ''; $('locLabel').textContent = '–'; $('fnum').value = ''; $('drawInfo').textContent = 'No drawing'; $('issueBadge').hidden = true; $('healthDot').className = '';
+}
+async function openFile(file) {
+  if (!file) return;
+  showProgress('Opening ' + file.name);
+  try {
+    await loadDoc(file);
+    document.title = 'Review — ' + file.name;
+    const saved = LS.get(docKey(), null);
+    S.review = Object.assign({ verified: {}, notes: {}, corrections: {}, locs: {} }, saved?.review || {});
+    S.detected = await detectSections(setProgress);
+    S.sections = saved?.sections || structuredClone(S.detected);
+    sectionsStep(!!saved?.sections, saved?.cur);
+  } catch (e) { console.error(e); setup.body.innerHTML = `<p style="color:var(--err)"><b>Could not open this PDF.</b></p><pre class="small">${esc(e && (e.stack || e.message || e))}</pre>`; setup.foot.innerHTML = '<button id="again">Choose another file</button>'; $('again').onclick = () => $('fileIn').click(); }
+}
+function sectionsStep(fromSaved, resumeAt) {
+  openModal('mSetup'); setup.title.textContent = 'Confirm sections — ' + S.fileName;
+  const d = S.detected || { table: [], drawings: [], photos: [] };
+  const row = (key, label, hint) => `<div class="secrow"><b>${label}</b><input type="text" id="sec_${key}" value="${fmtPages(S.sections[key])}" placeholder="e.g. 12-14"><span class="small muted">${hint}</span></div>`;
+  setup.body.innerHTML = `<p>${S.numPages} pages. Check the page ranges below and correct them if needed (e.g. <span class="kbd">12-14</span> or <span class="kbd">40, 42, 45-60</span>).${fromSaved ? ' <i>Using the ranges saved last time for this document.</i>' : ''}</p>
+    ${row('table', 'Table 3.1', `detected: ${fmtPages(d.table) || 'none'}`)}
+    ${row('drawings', 'Drawings', `detected: ${fmtPages(d.drawings) || 'none'} (pages with red circled numbers)`)}
+    ${row('photos', 'Photographs', `detected: ${fmtPages(d.photos) || 'none'} (pages with "Photograph xx:" captions)`)}
+    <p class="small muted">Preview a page: <input type="number" id="pvN" min="1" max="${S.numPages}" style="width:80px"> <button id="pvGo">Show</button></p><div id="pv"></div>`;
+  setup.foot.innerHTML = `<button id="secRedetect">Use detected</button><span style="flex:1"></span><button id="secGo" class="primary">Continue</button>`;
+  $('pvGo').onclick = async () => { const n = +$('pvN').value; if (!(n >= 1 && n <= S.numPages)) return; const inf = await pageInfo(n); const c = await cropCanvas(n, [0, 0, inf.w, inf.h], 0.9); c.style.maxWidth = '100%'; c.style.border = '1px solid var(--line)'; $('pv').innerHTML = ''; $('pv').appendChild(c); };
+  $('secRedetect').onclick = () => { S.sections = structuredClone(d); sectionsStep(false, resumeAt); };
+  $('secGo').onclick = async () => {
+    for (const k of ['table', 'drawings', 'photos']) S.sections[k] = parsePages($(`sec_${k}`).value, S.numPages);
+    if (!S.sections.table.length && !S.sections.drawings.length) return toast('Set at least the table and drawing pages');
+    saveDoc(); await runAnalysis(resumeAt);
+  };
+}
+async function runAnalysis(resumeAt) {
+  showProgress('Analysing'); await analyse(setProgress); await teachStep(false, resumeAt);
+}
+async function teachStep(force, resumeAt) {
+  const clusters = clusterUnknown();
+  if (!clusters.length) return finishSetup(resumeAt);
+  openModal('mSetup'); setup.title.textContent = 'Teach the digit shapes';
+  const N = CFG.glyph.size; const shown = clusters.slice(0, 60);
+  setup.body.innerHTML = `<p>${clusters.length} digit shape${clusters.length > 1 ? 's' : ''} not recognised yet. Type the digit each shape shows (0–9). Type <b>-</b> for a shape that is not a digit (it will be ignored). Leave blank to skip. This is saved and reused for future reports.</p><div class="glyphs" id="gl"></div>`;
+  const gl = $('gl');
+  for (let ci = 0; ci < shown.length; ci++) {
+    const c = shown[ci]; const card = document.createElement('div'); card.className = 'gcard';
+    card.appendChild(bitsCanvas(c.bits, N, 2));
+    const ctxBox = document.createElement('div'); ctxBox.style.display = 'flex'; ctxBox.style.gap = '4px'; card.appendChild(ctxBox);
+    card.insertAdjacentHTML('beforeend', `<div><input data-ci="${ci}" maxlength="1" value="${c.guess && c.guess !== '-' ? '' : ''}"><div class="small muted">${c.members.length}×</div></div>`);
+    gl.appendChild(card);
+    for (const { m, d } of c.members.slice(0, 2)) {
+      try { const g = d.g.b; const pad = m.r * 0.25; const cv = await cropCanvas(m.page, [m.x - m.r - pad, m.y - m.r - pad, m.x + m.r + pad, m.y + m.r + pad], Math.min(8, 60 / (m.r * 2.5)));
+        const sc = cv.width / (2 * (m.r + pad)); const ctx = cv.getContext('2d'); ctx.strokeStyle = '#1f6feb'; ctx.lineWidth = 2; ctx.strokeRect((g[0] - (m.x - m.r - pad)) * sc - 1, (g[1] - (m.y - m.r - pad)) * sc - 1, (g[2] - g[0]) * sc + 2, (g[3] - g[1]) * sc + 2);
+        cv.style.width = '60px'; cv.title = `page ${m.page}`; ctxBox.appendChild(cv); } catch { }
+    }
+  }
+  gl.querySelectorAll('input').forEach((inp, k, all) => inp.addEventListener('input', () => { if (inp.value && all[k + 1]) all[k + 1].focus(); }));
+  setup.foot.innerHTML = `<span class="small muted" style="flex:1">Each card shows the stored shape (left) and where it appears on the drawing (blue box).</span><button id="tSkip">Skip</button><button id="tSave" class="primary">Save digits</button>`;
+  setTimeout(() => gl.querySelector('input')?.focus(), 50);
+  $('tSkip').onclick = () => finishSetup(resumeAt);
+  $('tSave').onclick = async () => {
+    let added = 0;
+    gl.querySelectorAll('input').forEach(inp => { const v = inp.value.trim(); if (!/^[0-9-]$/.test(v)) return; const c = shown[+inp.dataset.ci]; const reps = [c.bits, ...c.members.slice(1, 3).map(x => x.d.bits)]; addToLibrary(v, reps); added++; });
+    for (const m of S.markers) readMarker(m, S.scans.get(m.page).red);
+    rebuildFindings(); toast(`${added} shape${added === 1 ? '' : 's'} saved`);
+    if (added && clusterUnknown().length) return teachStep(force, resumeAt);
+    finishSetup(resumeAt);
+  };
+}
+function finishSetup(resumeAt) {
+  closeModal('mSetup'); S.readyForReview = true; S.untaught = clusterUnknown().length; computeIssues();
+  const first = (resumeAt != null && S.findings.has(resumeAt)) ? resumeAt : S.order[0];
+  if (first != null) selectFinding(first); else toast('No findings detected — open Diagnostics');
+  const e = S.issues.filter(i => i.level === 'err').length, w = S.issues.filter(i => i.level === 'warn').length;
+  const H = healthCheck(); updateHealthDot(H);
+  toast(`${S.rows.size} table rows · ${S.markers.length} markers · ${S.photos.length} photos · ${e} errors, ${w} checks — ${healthLine(H)}`, 5000);
+  if (H.some(h => h.level === 'bad')) showHealth();
+}
+
+// file open
+$('openBtn').onclick = () => $('fileIn').click();
+document.addEventListener('click', e => {
+  if (e.target.closest('#openBtn2')) $('fileIn').click();
+  if (e.target.closest('#selfTestLink')) { e.preventDefault(); if (!S.pdf || confirm('The self-test closes the open report. Continue?')) $('stFile').click(); }
+});
+$('stFile').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) runSelfTest(f); };
+$('fileIn').onchange = e => { openFile(e.target.files[0]); e.target.value = ''; };
+$('sectionsBtn').onclick = () => { if (S.pdf) sectionsStep(true, S.cur); };
+['dragover', 'dragenter'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); $('drop')?.classList.add('hover'); }));
+['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); $('drop')?.classList.remove('hover'); }));
+document.addEventListener('drop', e => { const f = e.dataTransfer?.files?.[0]; if (f) openFile(f); });
+window.addEventListener('resize', () => { if (S.cur != null) { const f = S.findings.get(S.cur); const m = f?.markers[S.loc]; if (m) focusMarker(m); else fitView(); } });
+pdfjsReady.then(l => { pdfjs = l; }).catch(e => { setup.body.innerHTML = `<p style="color:var(--err)"><b>The built-in PDF engine failed to start.</b> ${esc(e.message || e)}</p><p class="small">See COPILOT_GUIDE.md → "PDF engine failed to start".</p>`; });
+// test hook (used by automated tests; harmless)
+window.__FRA = { S, CFG: () => CFG, setCFG: c => { CFG = c; libCache = null; }, rasterDetect, analyse, clusterUnknown, sim, healthCheck, healthLine, runSelfTest, openFile, selectFinding, buildDiagnostics, addToLibrary, readMarker, rebuildFindings };
+</script>
+
+<!-- PDF engine (pdf.js 6.2.108, Apache-2.0). Do not edit. -->
+<script src="pdf-engine.js" onerror="window.__PDFJS_ENGINE_MISSING=true"></script>
+</body>
+</html>
